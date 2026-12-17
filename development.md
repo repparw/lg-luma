@@ -1339,9 +1339,10 @@ after 6 s, because SAM can accept the first launch right after the old process s
 starting anything; otherwise the mount is removed again. A mount whose source is Luma's executable
 counts as its own also after a package update (`//deleted`) and is replaced; any other mount over
 LG's executable is refused. `disable` unmounts (lazily while Home runs), stops Luma and reopens LG
-Home if Home was in front. While mounted, `/var/run/luma-home` names Luma, so a normal
-tile launch redirects to the Home instance: the tile's jail sees `/usr/bin` without the mount but
-shares `/var/run`, which is volatile like the mount itself. LG's file stays underneath, and a cold boot
+Home if Home was in front. While mounted, `/var/run/luma-home` names Luma, so tile and TV Input
+launches can redirect to the Home instance. If the jail cannot see a local marker, Luma asks
+Homebrew Channel to check the host's runtime marker and target, with an 800 ms timeout.
+Only LG's Home and Full Home IDs are accepted. LG's file stays underneath, and a cold boot
 without the hook gives LG's Home back. Verified on an LG 49UN7100
 (webOS 5): Home key to Luma in about 0.4 s instead of a restart of about 2 s.
 
@@ -1687,6 +1688,9 @@ positions, keeping their configuration. Background thumbnails reserve their 16:9
 pairing and device management. The HTTP transport is unencrypted and intended for trusted
 networks. `web-devices.json` stores device IDs, key hashes, pairing and activity times and the
 last peer IP. Activity is checkpointed hourly or on address changes to limit flash writes.
+After a restart, saved entries show re-pairing guidance until the browser presents a valid
+cookie. An authenticated settings load renews the HttpOnly cookie. The TV cannot identify
+a browser by its name or IP when the cookie is missing.
 Keys expire after 90 days of inactivity. Revocation commits the new list before reporting
 success, closes matching sockets and invalidates queued work. Disabling access invalidates the
 current session generation without deleting device records. Wallpaper uploads are serialized
