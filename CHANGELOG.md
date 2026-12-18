@@ -1,5 +1,11 @@
 # lg-luma
 
+## 3.21.2
+
+### Patch Changes
+
+- 848cbdc: Reduce the IPK size with lossless font compression and indexed vector artwork. Keep editable weather sources available in the repository.
+
 ## 3.21.1
 
 ### Patch Changes
