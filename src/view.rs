@@ -1653,6 +1653,10 @@ fn home_widgets(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDate
             market_widget(out, state, assets, widget, cell);
             continue;
         }
+        if widget.kind() == HomeWidget::HouseControl {
+            house_control_widget(out, state, assets, cell, now);
+            continue;
+        }
         if widget.kind() == HomeWidget::Weather {
             let config = state.preferences.weather_settings(widget);
             if config.small
@@ -1756,6 +1760,339 @@ fn home_widgets(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDate
         );
     }
     out.fade(start, 1. - state.drawer_progress(), 1.);
+}
+
+fn house_control_widget(
+    out: &mut Scene,
+    state: &State,
+    assets: &Assets,
+    cell: Rect,
+    now: OffsetDateTime,
+) {
+    let language = state.preferences.language;
+    out.glass(cell, 20.);
+    out.border(cell, 20., 1., c(0xffffff, 0.1));
+
+    let padding = 16.;
+    let inner = Rect::new(
+        cell.x + padding,
+        cell.y + padding,
+        cell.w - padding * 2.,
+        (cell.h - padding * 2.).max(64.),
+    );
+
+    if let crate::house_control::Status::Ready(snapshot) = state.house_control.status()
+        && !snapshot.lights.is_empty()
+    {
+        let gap = 12.;
+        let preview_w = inner.h.min((inner.w - gap) * 0.46);
+        let preview_rect = Rect::new(inner.x, inner.y, preview_w, inner.h);
+        let controls_rect = Rect::new(
+            preview_rect.x + preview_rect.w + gap,
+            inner.y,
+            inner.w - preview_rect.w - gap,
+            inner.h,
+        );
+
+        out.shape(preview_rect, 12., c(0x0b0e14, 0.92));
+        if let Some(preview) = &snapshot.preview {
+            // Preserve aspect ratio in the ~1:1 left preview pane so non-square previews never stretch.
+            out.image(preview.path.clone(), preview_rect, 12., true);
+        }
+        if state.focus == Target::HouseControlPreview {
+            out.ring(preview_rect, 12.);
+        }
+        out.control(Target::HouseControlPreview, preview_rect, false);
+
+        let title = snapshot
+            .home_name
+            .as_deref()
+            .unwrap_or_else(|| language.t("house_control"));
+        let (title, title_style) =
+            assets.fit_line(title, text(19., 600, -0.02), controls_rect.w, 14.);
+        let summary = language.format(
+            "houseControlLightsOn",
+            &[
+                ("on", &snapshot.lights_on.to_string()),
+                ("total", &snapshot.lights_total.to_string()),
+            ],
+        );
+        let now_secs = now.unix_timestamp();
+        let status_line = if let Some(err_key) = state.house_control.last_error() {
+            language.t(err_key).to_owned()
+        } else {
+            let mut parts = vec![summary];
+            if let Some(updated_secs) = snapshot.updated_secs() {
+                parts.push(crate::markets::relative_age(
+                    language,
+                    updated_secs,
+                    now_secs,
+                ));
+            }
+            if snapshot.is_stale(now_secs) {
+                parts.push(language.t("lastReading").to_owned());
+            }
+            parts.join(" · ")
+        };
+        let (status_line, status_style) =
+            assets.fit_line(&status_line, text(14.5, 450, 0.), controls_rect.w, 12.);
+        out.text(
+            title,
+            Rect::new(controls_rect.x, controls_rect.y, controls_rect.w, 22.),
+            title_style,
+            WHITE,
+            false,
+        );
+        out.text(
+            status_line,
+            Rect::new(controls_rect.x, controls_rect.y + 22., controls_rect.w, 18.),
+            status_style,
+            if state.house_control.last_error().is_some() {
+                c(0xfbbf24, 0.92)
+            } else {
+                c(0xf5f5f5, 0.72)
+            },
+            false,
+        );
+
+        let list_top = controls_rect.y + 46.;
+        let list_h = (controls_rect.h - 46.).max(44.);
+        let row_gap = 6.;
+        let count = snapshot.lights.len() as f32;
+        let row_h = ((list_h - row_gap * (count - 1.).max(0.)) / count).min(46.);
+        for (index, light) in snapshot.lights.iter().enumerate() {
+            let row_rect = Rect::new(
+                controls_rect.x,
+                list_top + index as f32 * (row_h + row_gap),
+                controls_rect.w,
+                row_h,
+            );
+            let target = Target::HouseControlLight(light.id.clone());
+            let focused = state.focus == target;
+            let pending = state.house_control.is_light_pending(&light.id);
+            let fill = if focused {
+                WHITE
+            } else if !light.available {
+                c(0xffffff, 0.04)
+            } else if light.on {
+                c(0xfbbf24, 0.22)
+            } else {
+                c(0xffffff, 0.09)
+            };
+            out.shape(row_rect, 10., fill);
+
+            let dot_color = if pending {
+                c(0x94a3b8, 0.9)
+            } else if !light.available {
+                c(0x94a3b8, 0.4)
+            } else if light.on {
+                c(0xf59e0b, 1.0)
+            } else if focused {
+                c(0x64748b, 0.8)
+            } else {
+                c(0xffffff, 0.28)
+            };
+            let dot_y = row_rect.y + (row_rect.h - 10.) / 2.;
+            out.shape(Rect::new(row_rect.x + 12., dot_y, 10., 10.), 5., dot_color);
+
+            let badge = if pending {
+                language.t("houseControlLightPending")
+            } else if !light.available {
+                language.t("houseControlLightOffline")
+            } else if light.on {
+                language.t("houseControlLightOn")
+            } else {
+                language.t("houseControlLightOff")
+            };
+            let (badge_text, badge_style) = assets.fit_line(badge, text(14., 600, 0.), 68., 11.);
+            let badge_w = 68.;
+            let name_w = (row_rect.w - 30. - badge_w - 12.).max(40.);
+            let (name_text, name_style) =
+                assets.fit_line(&light.name, text(16., 550, 0.), name_w, 12.);
+            let text_y = row_rect.y + (row_rect.h - 20.) / 2.;
+            let primary_color = if focused {
+                c(0x181c22, 1.0)
+            } else if !light.available {
+                c(0xf5f5f5, 0.45)
+            } else {
+                WHITE
+            };
+            let secondary_color = if focused {
+                c(0x181c22, 0.78)
+            } else if light.on && light.available && !pending {
+                c(0xfde68a, 0.95)
+            } else if !light.available {
+                c(0xf5f5f5, 0.4)
+            } else {
+                c(0xf5f5f5, 0.68)
+            };
+            out.text(
+                name_text,
+                Rect::new(row_rect.x + 30., text_y, name_w, 20.),
+                name_style,
+                primary_color,
+                false,
+            );
+            out.text(
+                badge_text,
+                Rect::new(
+                    row_rect.x + row_rect.w - badge_w - 10.,
+                    text_y + 1.,
+                    badge_w,
+                    18.,
+                ),
+                badge_style,
+                secondary_color,
+                true,
+            );
+            if focused {
+                out.ring(row_rect, 10.);
+            }
+            out.control(target, row_rect, false);
+        }
+        return;
+    }
+
+    let preview_rect = inner;
+    out.shape(preview_rect, 12., c(0x14181e, 0.55));
+    match state.house_control.status() {
+        crate::house_control::Status::Ready(snapshot) => {
+            if let Some(preview) = &snapshot.preview {
+                out.image(preview.path.clone(), preview_rect, 12., true);
+                out.shape(
+                    Rect::new(
+                        preview_rect.x,
+                        preview_rect.y + preview_rect.h - 56.,
+                        preview_rect.w,
+                        56.,
+                    ),
+                    12.,
+                    c(0x0c1015, 0.62),
+                );
+            }
+            let title = snapshot
+                .home_name
+                .as_deref()
+                .unwrap_or_else(|| language.t("house_control"));
+            let (title, title_style) =
+                assets.fit_line(title, text(22., 600, -0.02), preview_rect.w - 24., 16.);
+            let summary = language.format(
+                "houseControlLightsOn",
+                &[
+                    ("on", &snapshot.lights_on.to_string()),
+                    ("total", &snapshot.lights_total.to_string()),
+                ],
+            );
+            let now_secs = now.unix_timestamp();
+            let mut status_parts = vec![summary];
+            if let Some(updated_secs) = snapshot.updated_secs() {
+                status_parts.push(crate::markets::relative_age(
+                    language,
+                    updated_secs,
+                    now_secs,
+                ));
+            }
+            if snapshot.is_stale(now_secs) {
+                status_parts.push(language.t("lastReading").to_owned());
+            }
+            let status_line = status_parts.join(" · ");
+            let (status_line, status_style) =
+                assets.fit_line(&status_line, text(16., 450, 0.), preview_rect.w - 24., 13.);
+            let text_y = if snapshot.preview.is_some() {
+                preview_rect.y + preview_rect.h - 50.
+            } else {
+                preview_rect.y + 18.
+            };
+            out.text(
+                title,
+                Rect::new(preview_rect.x + 12., text_y, preview_rect.w - 24., 26.),
+                title_style,
+                WHITE,
+                false,
+            );
+            out.text(
+                status_line,
+                Rect::new(
+                    preview_rect.x + 12.,
+                    text_y + 24.,
+                    preview_rect.w - 24.,
+                    22.,
+                ),
+                status_style,
+                c(0xf5f5f5, 0.78),
+                false,
+            );
+        }
+        crate::house_control::Status::Unavailable { reason_key } => {
+            let (title, title_style) = assets.fit_line(
+                language.t("house_control"),
+                text(22., 600, -0.02),
+                preview_rect.w - 24.,
+                16.,
+            );
+            let (reason, reason_style) = assets.fit_line(
+                language.t(reason_key),
+                text(16., 450, 0.),
+                preview_rect.w - 24.,
+                13.,
+            );
+            out.text(
+                title,
+                Rect::new(
+                    preview_rect.x + 12.,
+                    preview_rect.y + 18.,
+                    preview_rect.w - 24.,
+                    26.,
+                ),
+                title_style,
+                WHITE,
+                false,
+            );
+            out.text(
+                reason,
+                Rect::new(
+                    preview_rect.x + 12.,
+                    preview_rect.y + 48.,
+                    preview_rect.w - 24.,
+                    22.,
+                ),
+                reason_style,
+                c(0xf5f5f5, 0.72),
+                false,
+            );
+        }
+    }
+    if state.focus == Target::HouseControlPreview {
+        out.ring(preview_rect, 12.);
+    }
+    out.control(Target::HouseControlPreview, preview_rect, false);
+}
+
+fn house_control_settings(out: &mut Scene, state: &State, assets: &Assets) {
+    let language = state.preferences.language;
+    let app_id = state.preferences.house_control.resolved_app_id();
+    Row::setting(
+        Target::HouseControlOpenApp,
+        164.8 - state.scroll,
+        language.t("houseControlOpenApp"),
+    )
+    .icon(Some("grid"))
+    .value(Some(app_id))
+    .chevron(true)
+    .draw(out, state, assets);
+    let help = language.t("houseControlHelp");
+    let style = text(18., 400, 0.).leading(1.45);
+    let height = assets.lines(help, style, 1056.) as f32 * style.size * style.line_height;
+    let panel = Rect::new(640., 268.8 - state.scroll, 1120., height + 48.);
+    out.glass(panel, 20.);
+    out.border(panel, 20., 1., c(0xffffff, 0.07));
+    out.text(
+        help,
+        Rect::new(panel.x + 32., panel.y + 24., panel.w - 64., height + 8.),
+        style,
+        c(0xf5f5f5, 0.8),
+        false,
+    );
 }
 
 fn market_widget(out: &mut Scene, state: &State, assets: &Assets, kind: HomeWidget, cell: Rect) {
@@ -3276,6 +3613,7 @@ fn settings_sidebar(out: &mut Scene, state: &State, assets: &Assets) {
             };
             let sub = match &state.subpage {
                 Some(Subpage::Market(kind)) => language.t(kind.key()),
+                Some(Subpage::HouseControl) => language.t("house_control"),
                 Some(Subpage::Greeting) => language.t("greeting"),
                 Some(Subpage::Weather) => language.t("weather"),
                 Some(Subpage::Shortcuts) => language.t("shortcuts"),
@@ -3629,6 +3967,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
             subpage,
             Subpage::WeatherLocation
                 | Subpage::Market(_)
+                | Subpage::HouseControl
                 | Subpage::Weather
                 | Subpage::WeatherStyle
                 | Subpage::WeatherIcons
@@ -3643,6 +3982,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
         ) {
             match subpage {
                 Subpage::Market(kind) => market_settings(out, state, assets, *kind),
+                Subpage::HouseControl => house_control_settings(out, state, assets),
                 Subpage::WeatherLocation => location_settings(out, state, assets),
                 Subpage::Weather => weather_settings(out, state, assets),
                 Subpage::WeatherStyle => weather_style_settings(out, state, assets),
@@ -3807,7 +4147,8 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
             | Subpage::WebAccess
             | Subpage::GuestWifi
             | Subpage::AppDrawer
-            | Subpage::Market(_) => {
+            | Subpage::Market(_)
+            | Subpage::HouseControl => {
                 unreachable!()
             }
             Subpage::WidgetPosition(_) => unreachable!(),
@@ -4361,6 +4702,10 @@ fn widget_label(state: &State, widget: HomeWidget) -> String {
                 .clone(),
         )
         .filter(|symbol| !symbol.is_empty()),
+        HomeWidget::HouseControl => state
+            .house_control
+            .snapshot()
+            .and_then(|snapshot| snapshot.home_name.clone()),
         _ => None,
     };
     detail.unwrap_or_else(|| state.preferences.language.t(widget.key()).to_owned())
@@ -4441,7 +4786,7 @@ fn widget_grid(out: &mut Scene, state: &State, assets: &Assets, moving: Option<H
             if state.preferences.widget_at(position).is_none()
                 && HomeWidget::ALL
                     .into_iter()
-                    .any(|widget| state.preferences.available_widget(widget).is_some())
+                    .any(|widget| state.available_widget(widget).is_some())
             {
                 out.text(
                     "+",
@@ -5105,7 +5450,7 @@ fn widget_menu(out: &mut Scene, state: &State, assets: &Assets, cell: usize, cat
     if catalog {
         for widget in HomeWidget::ALL
             .into_iter()
-            .filter_map(|widget| state.preferences.available_widget(widget))
+            .filter_map(|widget| state.available_widget(widget))
         {
             actions.push((Target::AddWidget(widget), widget.key(), "grid"));
         }
@@ -6344,7 +6689,7 @@ mod tests {
                     rect.w,
                     match widget {
                         HomeWidget::Greeting => 1160.,
-                        HomeWidget::Weather => 568.,
+                        HomeWidget::Weather | HomeWidget::HouseControl => 568.,
                         _ => 272.,
                     }
                 );

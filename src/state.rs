@@ -89,6 +89,9 @@ pub enum Target {
     MapperSearch,
     StockResult(String),
     MarketCurrency,
+    HouseControlPreview,
+    HouseControlLight(String),
+    HouseControlOpenApp,
     Nav(usize),
     InputsMenu,
     SettingsMenu,
@@ -228,6 +231,7 @@ pub enum Overlay {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Subpage {
     Market(HomeWidget),
+    HouseControl,
     WidgetPosition(HomeWidget),
     Greeting,
     DateFormat,
@@ -342,6 +346,7 @@ pub struct State {
     pub extra_weather: Vec<weather::Weather>,
     pub stock_search: crate::markets::StockSearch,
     pub markets: crate::markets::Markets,
+    pub house_control: crate::house_control::HouseControl,
     pub page: Page,
     pub focus: Target,
     pub inventory: Inventory,
@@ -464,6 +469,7 @@ impl State {
             weather: weather::Weather::default(),
             markets: crate::markets::Markets::default(),
             stock_search: Default::default(),
+            house_control: crate::house_control::HouseControl::default(),
             active_weather: HomeWidget::Weather,
             widget_position_cell: 0,
             extra_weather: (0..HOME_GRID_CELLS)
@@ -1258,6 +1264,37 @@ impl State {
         {
             self.focus = self.first_input_target();
         }
+        if let Target::AddWidget(widget) = self.focus
+            && self.available_widget(widget.kind()) != Some(widget)
+        {
+            self.focus = HomeWidget::ALL
+                .into_iter()
+                .find_map(|kind| self.available_widget(kind))
+                .map_or(Target::CloseDialog, Target::AddWidget);
+        }
+        if matches!(self.focus, Target::HouseControlPreview)
+            && !self.preferences.has_widget(HomeWidget::HouseControl)
+        {
+            self.focus = self.first_content();
+        }
+        if let Target::HouseControlLight(id) = &self.focus {
+            if !self.preferences.has_widget(HomeWidget::HouseControl) {
+                self.focus = self.first_content();
+            } else if !self
+                .house_control
+                .interactive_lights()
+                .iter()
+                .any(|light| &light.id == id)
+            {
+                self.focus = self
+                    .house_control
+                    .interactive_lights()
+                    .first()
+                    .map_or(Target::HouseControlPreview, |light| {
+                        Target::HouseControlLight(light.id.clone())
+                    });
+            }
+        }
         if matches!(self.overlay, Some(Overlay::Inputs))
             && self.focus == Target::InputsMenu
             && let Some(input) = self
@@ -1741,6 +1778,20 @@ impl State {
         self.dirty = true;
     }
 
+    /// Returns true only when the trusted House Control companion app is present in the
+    /// installed app inventory (Android-like install gate; never auto-places the widget).
+    pub fn house_control_installed(&self) -> bool {
+        let app_id = self.preferences.house_control.resolved_app_id();
+        self.inventory.apps.iter().any(|app| app.id == app_id)
+    }
+
+    pub fn available_widget(&self, kind: HomeWidget) -> Option<HomeWidget> {
+        if kind.kind() == HomeWidget::HouseControl && !self.house_control_installed() {
+            return None;
+        }
+        self.preferences.available_widget(kind)
+    }
+
     fn open_widget_catalog(&mut self, cell: usize) {
         self.overlay = Some(Overlay::WidgetCatalog {
             cell,
@@ -1748,7 +1799,7 @@ impl State {
         });
         self.focus = HomeWidget::ALL
             .into_iter()
-            .find_map(|kind| self.preferences.available_widget(kind))
+            .find_map(|kind| self.available_widget(kind))
             .map_or(Target::CloseDialog, Target::AddWidget);
         self.panel_started = (!self.preferences.reduced_motion).then(Instant::now);
     }
@@ -1819,6 +1870,9 @@ impl State {
         self.focus = match self.subpage.take() {
             Some(Subpage::Market(widget) | Subpage::WidgetPosition(widget)) => {
                 Target::WidgetCell(self.preferences.widget_position(widget).cell())
+            }
+            Some(Subpage::HouseControl) => {
+                Target::WidgetCell(self.preferences.house_control.position.cell())
             }
             Some(Subpage::Greeting) => {
                 Target::WidgetCell(self.preferences.greeting_position.cell())
@@ -2277,7 +2331,11 @@ impl State {
                     Direction::Down if self.subpage == Some(Subpage::WebAccess) => {
                         self.focus(Target::WebAccessPair, controls)
                     }
-                    Direction::Down if self.page == Page::Home && self.dock_apps().is_empty() => {
+                    Direction::Down
+                        if self.page == Page::Home
+                            && self.dock_apps().is_empty()
+                            && !self.preferences.has_widget(HomeWidget::HouseControl) =>
+                    {
                         self.open(1);
                         self.focus = self.first_content();
                     }
@@ -2287,6 +2345,15 @@ impl State {
                             && self.preferences.weather_location.is_none()
                         {
                             Target::WeatherConfigure
+                        } else if self.page == Page::Home
+                            && self.preferences.has_widget(HomeWidget::HouseControl)
+                        {
+                            self.house_control
+                                .interactive_lights()
+                                .first()
+                                .map_or(Target::HouseControlPreview, |light| {
+                                    Target::HouseControlLight(light.id.clone())
+                                })
                         } else {
                             self.first_content()
                         },
@@ -2320,6 +2387,16 @@ impl State {
             }
             if self.page == Page::Home && self.focus == Target::WeatherConfigure {
                 match direction {
+                    Direction::Down if self.preferences.has_widget(HomeWidget::HouseControl) => {
+                        let target = self
+                            .house_control
+                            .interactive_lights()
+                            .first()
+                            .map_or(Target::HouseControlPreview, |light| {
+                                Target::HouseControlLight(light.id.clone())
+                            });
+                        self.focus(target, controls)
+                    }
                     Direction::Down
                         if self.focus == Target::WeatherConfigure
                             && !self.dock_apps().is_empty() =>
@@ -2335,6 +2412,73 @@ impl State {
                 }
                 return vec![];
             }
+            if self.page == Page::Home && self.focus == Target::HouseControlPreview {
+                match direction {
+                    Direction::Up => self.focus(
+                        if self.preferences.weather_visible()
+                            && self.preferences.weather_location.is_none()
+                        {
+                            Target::WeatherConfigure
+                        } else {
+                            self.first_input_target()
+                        },
+                        controls,
+                    ),
+                    Direction::Down => {
+                        if !self.dock_apps().is_empty() {
+                            self.focus(self.first_content(), controls);
+                        } else {
+                            self.open(1);
+                            self.focus = self.first_content();
+                        }
+                    }
+                    Direction::Right => {
+                        if let Some(light) = self.house_control.interactive_lights().first() {
+                            self.focus(Target::HouseControlLight(light.id.clone()), controls);
+                        }
+                    }
+                    Direction::Left => {}
+                }
+                return vec![];
+            }
+            if self.page == Page::Home
+                && let Target::HouseControlLight(id) = self.focus.clone()
+            {
+                let lights = self.house_control.interactive_lights();
+                if let Some(index) = lights.iter().position(|light| light.id == id) {
+                    match direction {
+                        Direction::Up if index > 0 => {
+                            let prev = lights[index - 1].id.clone();
+                            self.focus(Target::HouseControlLight(prev), controls);
+                        }
+                        Direction::Up => self.focus(
+                            if self.preferences.weather_visible()
+                                && self.preferences.weather_location.is_none()
+                            {
+                                Target::WeatherConfigure
+                            } else {
+                                self.first_input_target()
+                            },
+                            controls,
+                        ),
+                        Direction::Down if index + 1 < lights.len() => {
+                            let next = lights[index + 1].id.clone();
+                            self.focus(Target::HouseControlLight(next), controls);
+                        }
+                        Direction::Down => {
+                            if !self.dock_apps().is_empty() {
+                                self.focus(self.first_content(), controls);
+                            } else {
+                                self.open(1);
+                                self.focus = self.first_content();
+                            }
+                        }
+                        Direction::Left => self.focus(Target::HouseControlPreview, controls),
+                        Direction::Right => {}
+                    }
+                    return vec![];
+                }
+            }
             if self.page == Page::Home
                 && let Target::App(id) = &self.focus
             {
@@ -2349,6 +2493,16 @@ impl State {
                             };
                             let id = apps[next].id.clone();
                             self.focus(Target::App(id), controls);
+                        }
+                        Direction::Up if self.preferences.has_widget(HomeWidget::HouseControl) => {
+                            let target = self
+                                .house_control
+                                .interactive_lights()
+                                .first()
+                                .map_or(Target::HouseControlPreview, |light| {
+                                    Target::HouseControlLight(light.id.clone())
+                                });
+                            self.focus(target, controls);
                         }
                         Direction::Up => self.focus(
                             if index < 3 {
@@ -2394,6 +2548,7 @@ impl State {
                         .collect::<Vec<_>>();
                     Some(&stock_rows)
                 }
+                Some(Subpage::HouseControl) => Some(&[Target::HouseControlOpenApp]),
                 Some(Subpage::Greeting) => Some(&[
                     Target::DateToggle,
                     Target::DateFormat,
@@ -3612,8 +3767,11 @@ impl State {
             } => {
                 let position = WidgetPosition { column, row };
                 // Only an existing widget or the next extra one of its kind, as the TV offers.
-                let addable = self.preferences.widgets().contains(&widget)
-                    || self.preferences.available_widget(widget.kind()) == Some(widget);
+                let installed_ok =
+                    widget.kind() != HomeWidget::HouseControl || self.house_control_installed();
+                let addable = installed_ok
+                    && (self.preferences.widgets().contains(&widget)
+                        || self.available_widget(widget.kind()) == Some(widget));
                 if !addable || self.preferences.has_widget(widget) {
                     false
                 } else {
@@ -4048,6 +4206,22 @@ impl State {
                 }
                 return vec![Effect::Launch(id)];
             }
+            Target::HouseControlPreview | Target::HouseControlOpenApp if !self.launching => {
+                if !self.house_control_installed() {
+                    self.notify(self.preferences.language.t("houseControlUnavailable"));
+                    return vec![];
+                }
+                return vec![Effect::Launch(
+                    self.preferences.house_control.resolved_app_id().to_owned(),
+                )];
+            }
+            Target::HouseControlLight(id) => {
+                if let Err(key) = self.house_control.queue_light_toggle(&id) {
+                    self.notify(self.preferences.language.t(key));
+                }
+                self.dirty = true;
+                self.reconcile_focus();
+            }
             Target::OpenApp if !self.launching => {
                 if let Some(Overlay::Options { id, .. }) = &self.overlay
                     && self.inventory.apps.iter().any(|app| &app.id == id)
@@ -4249,7 +4423,9 @@ impl State {
                 }
             }
             Target::AddWidget(widget) => {
-                if self.preferences.has_widget(widget) {
+                if self.preferences.has_widget(widget)
+                    || self.available_widget(widget.kind()) != Some(widget)
+                {
                     return vec![];
                 }
                 if let Some(Overlay::WidgetCatalog { cell, .. }) = self.overlay.take() {
@@ -4296,12 +4472,14 @@ impl State {
                     HomeWidget::Greeting => Subpage::Greeting,
                     HomeWidget::Weather => Subpage::Weather,
                     HomeWidget::Crypto | HomeWidget::Stocks => Subpage::Market(widget),
+                    HomeWidget::HouseControl => Subpage::HouseControl,
                     _ => unreachable!(),
                 });
                 self.focus = match widget.kind() {
                     HomeWidget::Greeting => Target::DateToggle,
                     HomeWidget::Weather => Target::WeatherLocation,
                     HomeWidget::Crypto | HomeWidget::Stocks => Target::MarketSymbol(widget),
+                    HomeWidget::HouseControl => Target::HouseControlOpenApp,
                     _ => unreachable!(),
                 };
                 self.scroll = 0.;
@@ -4736,6 +4914,7 @@ impl State {
                     Some(
                         Subpage::WeatherLocation
                         | Subpage::Market(_)
+                        | Subpage::HouseControl
                         | Subpage::Greeting
                         | Subpage::Clock
                         | Subpage::AppDrawer
@@ -5013,6 +5192,16 @@ impl State {
         if self.page == Page::Settings && !matches!(self.focus, Target::Nav(_)) {
             self.focus = Target::Sidebar(self.section);
             self.scroll = 0.;
+            return vec![];
+        }
+        if self.page == Page::Home
+            && matches!(
+                self.focus,
+                Target::HouseControlLight(_) | Target::HouseControlPreview
+            )
+        {
+            self.house_control.clear_error();
+            self.focus = self.first_content();
             return vec![];
         }
         if self.page != Page::Home {

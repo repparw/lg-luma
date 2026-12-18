@@ -18,6 +18,7 @@ mod gamepad;
 mod glass_backdrop;
 #[cfg(any(test, all(feature = "webos", target_os = "linux", target_arch = "arm")))]
 mod helper_lifecycle;
+mod house_control;
 mod i18n;
 #[path = "input-refresh.rs"]
 mod input_refresh;
@@ -1181,6 +1182,18 @@ fn run() -> Result<(), String> {
         webos && public_update_checks,
         update::reported_path(&preferences_path),
     );
+    let house_control_dir = preferences_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let house_control_enabled = (webos
+        || house_control::BridgeConfig::load_from_dir(&house_control_dir).is_some())
+        && options.script.is_empty()
+        && options.time.is_none()
+        && options.frames.is_none()
+        && options.screenshot.is_none();
+    let house_control_service =
+        house_control::Service::new(house_control_dir, house_control_enabled);
     let platform = Platform::new(webos);
     let webhook_service = webhook::Service::new();
     let update_service = update::Service::new(public_update_checks);
@@ -2114,6 +2127,13 @@ fn run() -> Result<(), String> {
             visible,
             OffsetDateTime::now_utc().unix_timestamp(),
         );
+        state.dirty |= state.house_control.tick(
+            &house_control_service,
+            &state.preferences,
+            state.page,
+            visible,
+            OffsetDateTime::now_utc().unix_timestamp(),
+        );
         if std::mem::take(&mut state.update_check_requested) {
             if let Some(version) = &options.test_update_version {
                 state.update_response(Ok(
@@ -2808,6 +2828,13 @@ fn run() -> Result<(), String> {
         );
         state.dirty |= state.markets.tick(
             &market_service,
+            &state.preferences,
+            state.page,
+            visible,
+            OffsetDateTime::now_utc().unix_timestamp(),
+        );
+        state.dirty |= state.house_control.tick(
+            &house_control_service,
             &state.preferences,
             state.page,
             visible,

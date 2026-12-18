@@ -354,6 +354,7 @@ pub enum HomeWidget {
     Greeting,
     Crypto,
     Stocks,
+    HouseControl,
     ExtraWeather(u8),
     ExtraCrypto(u8),
     ExtraStocks(u8),
@@ -369,12 +370,18 @@ impl HomeWidget {
         }
     }
 
-    pub const ALL: [Self; 4] = [Self::Greeting, Self::Weather, Self::Crypto, Self::Stocks];
+    pub const ALL: [Self; 5] = [
+        Self::Greeting,
+        Self::Weather,
+        Self::Crypto,
+        Self::Stocks,
+        Self::HouseControl,
+    ];
 
     pub fn span(self) -> (u8, u8) {
         match self.kind() {
             Self::Greeting => (4, 1),
-            Self::Weather => (2, 2),
+            Self::Weather | Self::HouseControl => (2, 2),
             Self::Crypto | Self::Stocks => (1, 1),
             _ => unreachable!(),
         }
@@ -386,6 +393,7 @@ impl HomeWidget {
             Self::Greeting => "greeting",
             Self::Crypto => "crypto",
             Self::Stocks => "stocks",
+            Self::HouseControl => "house_control",
             _ => unreachable!(),
         }
     }
@@ -397,10 +405,11 @@ impl HomeWidget {
                 Self::Weather => 0,
                 Self::Crypto => 0,
                 Self::Stocks => 1,
+                Self::HouseControl => 4,
                 _ => unreachable!(),
             },
             row: match self.kind() {
-                Self::Weather => 1,
+                Self::Weather | Self::HouseControl => 1,
                 Self::Crypto | Self::Stocks => 2,
                 _ => 0,
             },
@@ -492,6 +501,8 @@ pub struct Preferences {
     pub crypto: crate::markets::Settings,
     #[serde(deserialize_with = "crate::markets::deserialize_settings")]
     pub stocks: crate::markets::Settings,
+    #[serde(deserialize_with = "crate::house_control::deserialize_settings")]
+    pub house_control: crate::house_control::Settings,
     pub weather_small: bool,
     pub weather_show_location: bool,
     pub weather_show_icon: bool,
@@ -577,6 +588,7 @@ impl Default for Preferences {
                 position: HomeWidget::Stocks.default_position(),
                 ..Default::default()
             },
+            house_control: crate::house_control::Settings::default(),
             weather_small: false,
             weather_show_location: true,
             weather_show_icon: true,
@@ -820,6 +832,7 @@ impl Preferences {
             HomeWidget::Weather => self.weather_position,
             HomeWidget::Crypto => self.crypto.position,
             HomeWidget::Stocks => self.stocks.position,
+            HomeWidget::HouseControl => self.house_control.position,
             HomeWidget::ExtraWeather(i) => self.extra_weather[usize::from(i)].position,
             HomeWidget::ExtraCrypto(i) => self.extra_crypto[usize::from(i)].position,
             HomeWidget::ExtraStocks(i) => self.extra_stocks[usize::from(i)].position,
@@ -832,6 +845,7 @@ impl Preferences {
             HomeWidget::Weather => self.show_weather,
             HomeWidget::Crypto => self.crypto.enabled,
             HomeWidget::Stocks => self.stocks.enabled,
+            HomeWidget::HouseControl => self.house_control.enabled,
             HomeWidget::ExtraWeather(i) => self
                 .extra_weather
                 .get(usize::from(i))
@@ -870,6 +884,7 @@ impl Preferences {
             HomeWidget::Weather => self.show_weather = present,
             HomeWidget::Crypto => self.crypto.enabled = present,
             HomeWidget::Stocks => self.stocks.enabled = present,
+            HomeWidget::HouseControl => self.house_control.enabled = present,
             HomeWidget::ExtraWeather(i) => self.extra_weather[usize::from(i)].enabled = present,
             HomeWidget::ExtraCrypto(i) => self.extra_crypto[usize::from(i)].enabled = present,
             HomeWidget::ExtraStocks(i) => self.extra_stocks[usize::from(i)].enabled = present,
@@ -917,6 +932,7 @@ impl Preferences {
             HomeWidget::Weather => self.weather_position = position,
             HomeWidget::Crypto => self.crypto.position = position,
             HomeWidget::Stocks => self.stocks.position = position,
+            HomeWidget::HouseControl => self.house_control.position = position,
             HomeWidget::ExtraWeather(i) => self.extra_weather[usize::from(i)].position = position,
             HomeWidget::ExtraCrypto(i) => self.extra_crypto[usize::from(i)].position = position,
             HomeWidget::ExtraStocks(i) => self.extra_stocks[usize::from(i)].position = position,
@@ -1064,6 +1080,7 @@ impl Preferences {
         }
         self.crypto.sanitize(HomeWidget::Crypto);
         self.stocks.sanitize(HomeWidget::Stocks);
+        self.house_control.sanitize();
         // Collapse the previous draft's untouched separate-Date arrangement.
         // Custom Greeting/Weather anchors remain unchanged.
         if self.legacy_date_position.take().is_some()

@@ -41,6 +41,8 @@ mod scroll_input_tests;
 #[path = "keyboard-input-tests.rs"]
 mod keyboard_input_tests;
 
+#[path = "house-control-tests.rs"]
+mod house_control_tests;
 #[path = "markets-ui-tests.rs"]
 mod markets_ui_tests;
 #[path = "weather-style-tests.rs"]

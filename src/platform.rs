@@ -14,7 +14,10 @@ mod installation;
 #[path = "platform-usb.rs"]
 mod usb;
 
-pub const APP_ID: &str = "com.ecklf.luma";
+pub const APP_ID: &str = match option_env!("LUMA_APP_ID") {
+    Some(id) => id,
+    None => "com.ecklf.luma",
+};
 pub const HOME_ID: &str = "com.webos.app.home";
 pub const FULL_HOME_ID: &str = "com.webos.app.fullhome";
 
