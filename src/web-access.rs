@@ -233,6 +233,7 @@ struct Pin {
 
 #[derive(Default)]
 struct Shared {
+    runtime: String,
     stock_search: Option<crate::markets::SearchClient>,
     stop: bool,
     enabled: bool,
@@ -294,6 +295,7 @@ impl Service {
     /// `weather` looks up places for the page's weather location search.
     pub fn new(
         path: PathBuf,
+        tv_preferences: Option<&std::path::Path>,
         loopback_only: bool,
         weather: crate::weather_service::Client,
         stock_search: Option<crate::markets::SearchClient>,
@@ -302,8 +304,22 @@ impl Service {
         let language = Arc::new(AtomicUsize::new(0));
         let worker_language = language.clone();
         let devices = load_devices(&path);
+        // Capture the running process, not appinfo.json from a possibly newer installation.
+        // Desktop and custom preference paths can include personal directory names.
+        let mut runtime = format!(
+            "Luma {} · {}",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("LUMA_REVISION").unwrap_or("local")
+        );
+        if let Some(preferences) = tv_preferences {
+            if let Ok(exe) = std::env::current_exe() {
+                runtime.push_str(&format!("\nexe: {}", exe.display()));
+            }
+            runtime.push_str(&format!("\npreferences: {}", preferences.display()));
+        }
         let shared = Arc::new(Mutex::new(Shared {
             devices,
+            runtime,
             stock_search,
             ..Shared::default()
         }));
@@ -486,6 +502,12 @@ impl Service {
 }
 
 impl Shared {
+    fn listing(&self) -> serde_json::Value {
+        let mut body = listing(&self.settings, &self.catalog);
+        body["runtime"] = serde_json::json!(self.runtime);
+        body
+    }
+
     fn authorized(&self, epoch: u64, id: &str) -> bool {
         self.enabled
             && !self.stop
@@ -1043,7 +1065,7 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
                 return json(stream, "200 OK", &status);
             }
             if api == "settings" {
-                let mut body = listing(&shared.settings, &shared.catalog);
+                let mut body = shared.listing();
                 body["device"] = serde_json::json!(device.name);
                 drop(shared);
                 // Refresh the browser's storage lifetime on authenticated page
@@ -1483,7 +1505,7 @@ fn arrange(
     shared.catalog.library.favorites = next.favorites.clone();
     shared.catalog.library.hidden = next.hidden.clone();
     shared.arranging = true;
-    let mut reply = listing(&shared.settings, &shared.catalog);
+    let mut reply = shared.listing();
     drop(shared);
     reply["device"] = serde_json::json!(name);
     context.send(Event::Arrange(next))?;
@@ -1528,7 +1550,7 @@ fn change_input(
     input.mode = change.mode;
     input.icon = change.icon.clone();
     shared.inputting = true;
-    let mut reply = listing(&shared.settings, &shared.catalog);
+    let mut reply = shared.listing();
     drop(shared);
     reply["device"] = serde_json::json!(name);
     context.send(Event::Input(change))?;
@@ -1600,7 +1622,7 @@ fn reply_listing(
         drop(shared);
         return unpaired(stream, context);
     };
-    let mut reply = listing(&shared.settings, &shared.catalog);
+    let mut reply = shared.listing();
     drop(shared);
     reply["device"] = serde_json::json!(name);
     if let (Some(reply), serde_json::Value::Object(extra)) = (reply.as_object_mut(), extra) {
@@ -1955,7 +1977,7 @@ fn edit_tile(
     };
     shared.catalog.tiles = tiles.clone();
     shared.tiling = true;
-    let mut reply = listing(&shared.settings, &shared.catalog);
+    let mut reply = shared.listing();
     drop(shared);
     reply["device"] = serde_json::json!(name);
     reply["id"] = serde_json::json!(id);
@@ -2114,7 +2136,7 @@ fn choose_place(
         shared.catalog.weather_location = place.clone();
     }
     shared.locating = true;
-    let mut reply = listing(&shared.settings, &shared.catalog);
+    let mut reply = shared.listing();
     drop(shared);
     reply["device"] = serde_json::json!(name);
     context.send(Event::WeatherLocation(choice.widget, place))?;
@@ -2353,7 +2375,7 @@ fn save(
         shared.revision += 1;
         Event::Settings(shared.revision, next)
     });
-    let mut reply = listing(&shared.settings, &shared.catalog);
+    let mut reply = shared.listing();
     drop(shared);
     reply["device"] = serde_json::json!(name);
     // Queue the change before replying; it applies even if the phone misses the reply.

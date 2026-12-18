@@ -4,6 +4,9 @@ set -eu
 # Use the webOS NDK's ARM soft-float ABI and sysroot for Rust AND SDL linking.
 : "${WEBOS_NDK:?Set WEBOS_NDK to the extracted and relocated webOS native toolchain}"
 ROOT=$(dirname "$(dirname "$(realpath "$0")")")
+# Identify the binary serving the paired page, even after an in-place update.
+LUMA_REVISION=$(git -C "$ROOT" rev-parse --short=10 HEAD 2>/dev/null || echo local)
+export LUMA_REVISION
 WEBOS_NDK=$(realpath "$WEBOS_NDK")
 CC="$WEBOS_NDK/bin/arm-webos-linux-gnueabi-gcc"
 [ -x "$CC" ] || { printf '%s\n' "Missing webOS compiler: $CC" >&2; exit 1; }
