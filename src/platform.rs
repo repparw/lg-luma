@@ -370,7 +370,14 @@ impl Platform {
                             if matches!(job.request, MapperRequest::Stop) {
                                 desktop_shortcut = "off".into();
                             }
-                            preview.handle(&job.request)
+                            let mut result = preview.handle(&job.request);
+                            if matches!(job.request, MapperRequest::Status)
+                                && let Ok(value) = &mut result
+                                && value["status"]["active"] == true
+                            {
+                                value["shortcut"] = json!(desktop_shortcut);
+                            }
+                            result
                         };
                         Response::ButtonMapper(job, result)
                     }
@@ -719,7 +726,9 @@ fn button_mapper_argument(request: &MapperRequest) -> Result<String, String> {
 fn button_mapper_call(job: &button_mapper::Job) -> MapperReply {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let request = &job.request;
-    let argument = if let Some(digest) = &job.startup {
+    let argument = if job.prefetch {
+        STANDARD.encode(br#"{"prefetch":true}"#)
+    } else if let Some(digest) = &job.startup {
         STANDARD.encode(json!({"startup":digest}).to_string())
     } else if let Some(reset) = &job.reset {
         STANDARD.encode(json!({"reset":reset}).to_string())
@@ -735,7 +744,9 @@ fn button_mapper_call(job: &button_mapper::Job) -> MapperReply {
     let response = crate::luna::call_with_timeout(
         uri,
         &payload,
-        std::time::Duration::from_secs(if matches!(request, MapperRequest::Test(_)) {
+        std::time::Duration::from_secs(if job.prefetch {
+            2
+        } else if matches!(request, MapperRequest::Test(_)) {
             45
         } else {
             30
@@ -1234,6 +1245,7 @@ pub fn normalize_apps(raw: &Value) -> Result<Vec<App>, String> {
             || is_home_id(id)
             || id.starts_with("com.webos.app.hdmi")
             || id.starts_with("com.webos.app.externalinput.")
+            || (!live && entry["noDisplay"] == true)
             || (!live && (visible == Some(&json!(false)) || visible == Some(&json!("false"))))
             || (!live
                 && ["com.webos.", "com.palm.", "com.lge."]

@@ -1,5 +1,31 @@
 # lg-luma
 
+## 3.21.1
+
+### Patch Changes
+
+- cdd2ea0: Reduce the size of the webOS executables with Thumb-2 code generation, size-focused compilation and compressed translations and companion pages.
+
+## 3.21.0
+
+### Minor Changes
+
+- 961afa6: Choose Previous, Next, Play/Pause, Mute and Inputs by name when mapping buttons on the TV or a paired device. Existing mappings show the new names automatically.
+
+## 3.20.0
+
+### Minor Changes
+
+- 2e6ef96: Search visible apps by name when mapping a button or adding an app rule. Both the TV and paired devices show app icons and rule counts, keep your place when you go back and hide unavailable actions.
+- fb4d83d: Choose a remote button by pressing it or picking its name. New and saved buttons now share one editor for single, long and double presses. Selecting an app saves the mapping immediately and offers Undo on the TV and paired devices.
+
+  Luma now checks the mapper when you open Settings so the Remote menu can appear right away.
+
+### Patch Changes
+
+- aaff012: Recognize a full TV restart after disabling a mapper, even when webOS restores the same boot ID. Recover older native Magic Mapper pauses without losing saved mappings.
+- d9f7180: Renew browser pairing cookies and show when a saved device may need to pair again after an update.
+
 ## 3.19.0
 
 ### Minor Changes

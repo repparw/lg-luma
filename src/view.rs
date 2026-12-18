@@ -2577,6 +2577,7 @@ struct Row<'a> {
     rect: Rect,
     title: &'a str,
     icon: Option<&'a str>,
+    app: Option<&'a App>,
     value: Option<&'a str>,
     description: Option<&'a str>,
     selected: bool,
@@ -2621,6 +2622,7 @@ impl<'a> Row<'a> {
             rect,
             title,
             icon: None,
+            app: None,
             value: None,
             description: None,
             selected: false,
@@ -2663,6 +2665,17 @@ impl<'a> Row<'a> {
             c(0xeeeeee, 0.73)
         };
         let mut x = self.rect.x + 24.2;
+        if let Some(app) = self.app {
+            app_face(
+                out,
+                assets,
+                app,
+                Rect::new(x, self.rect.y + 12., 64., 36.),
+                state.preferences.language,
+                5.,
+            );
+            x += 80.;
+        }
         if let Some(icon) = self.icon {
             out.icon(
                 assets,
@@ -2684,7 +2697,10 @@ impl<'a> Row<'a> {
             };
         let compact_value_width =
             if state.remote_page() && self.value.is_some() && self.icon.is_none() {
-                Some(mapper_detail_width(assets, self.title))
+                Some(
+                    mapper_detail_width(assets, self.title)
+                        - if self.app.is_some() { 80. } else { 0. },
+                )
             } else {
                 matches!(
                     self.target,
@@ -3343,7 +3359,7 @@ fn settings_sidebar(out: &mut Scene, state: &State, assets: &Assets) {
 }
 
 fn mapper_prompt(out: &mut Scene, state: &State, assets: &Assets) {
-    let panel = Rect::new(650., 420., 620., 240.);
+    let panel = Rect::new(650., 400., 620., 280.);
     out.controls.clear();
     out.modal = Some(panel);
     out.shape(Rect::new(0., 0., 1920., 1080.), 0., c(0x080b12, 0.70));
@@ -3354,7 +3370,16 @@ fn mapper_prompt(out: &mut Scene, state: &State, assets: &Assets) {
     out.shape(badge, 44., c(0xffffff, 0.08));
     out.border(badge, 44., 1., c(0xffffff, 0.10));
     out.icon(assets, "remote-control", badge.inset(18.), WHITE);
-    let prompt = state.preferences.language.t("mapperPressButton");
+    let language = state.preferences.language;
+    let hint = format!("OK · {}", language.t("mapperManual"));
+    out.text(
+        &hint,
+        Rect::new(panel.x, panel.y + 211., panel.w, 32.),
+        assets.fit_text(&hint, text(22., 500, 0.), panel.w - 72.),
+        c(0xffffff, 0.75),
+        true,
+    );
+    let prompt = language.t("mapperPressButton");
     let style = assets.fit_text(prompt, text(32., 550, -0.02), panel.w - 72.);
     out.text(
         prompt,
@@ -3389,7 +3414,7 @@ fn button_mapper(out: &mut Scene, state: &State, assets: &Assets) {
     if !listening && !title.is_empty() {
         line(out, &title, 164., 26.);
     }
-    if !hint.is_empty() {
+    if !listening && !hint.is_empty() {
         line(out, &hint, 201., 20.);
     }
     if !listening && !show_rows(m) {
@@ -3443,6 +3468,7 @@ fn button_mapper(out: &mut Scene, state: &State, assets: &Assets) {
         }
         return;
     }
+
     let (pinned, start, count) = m
         .panels
         .last()
@@ -3473,6 +3499,28 @@ fn button_mapper(out: &mut Scene, state: &State, assets: &Assets) {
         .draw(out, state, assets);
         y += pitch;
     }
+    if state.buttons.picking_app() {
+        let query = if state.text_input_active() && state.keyboard_field == TextField::MapperSearch
+        {
+            state.editing_display()
+        } else {
+            state.buttons.query().to_owned()
+        };
+        let mut title = language.t("mapperSearch").to_owned();
+        if !query.is_empty() {
+            title.push_str(" · ");
+            title.push_str(&query);
+        }
+        let (title, _) = assets.fit_line(&title, text(20.8, 550, -0.02), 960., 20.8);
+        Row::new(Target::MapperSearch, Rect::new(640., y, 1120., 60.), &title)
+            .icon(Some("search"))
+            .chevron(true)
+            .draw(out, state, assets);
+        y += pitch;
+        if !state.buttons.has_results() {
+            line(out, language.t("mapperNoMatches"), y, 20.);
+        }
+    }
     // The runtime scrolls back to the first key when selecting Settings (index 0).
     // Keep the last keys in view when navigating down to the footer instead.
     let start = if root
@@ -3498,28 +3546,16 @@ fn button_mapper(out: &mut Scene, state: &State, assets: &Assets) {
             | magic_mapper_runtime::editor::Op::App(_) => String::new(),
             _ => state.buttons.detail(m, index, language),
         };
-        if crate::button_mapper::disabled(m, index) {
-            let rect = Rect::new(640., y, 1120., 60.);
-            settings_surface(out, rect, 48.);
-            out.text(
-                format!("{title} · {detail}"),
-                Rect::new(664.2, y + 15.44, 1070., 29.12),
-                text(20.8, 550, -0.02),
-                c(0xeeeeee, 0.48),
-                false,
-            );
-            y += pitch;
-            continue;
-        }
         mapper_row(
             out,
             state,
             assets,
             Target::Choice(index),
             y,
+            crate::button_mapper::app_id(item),
             &title,
             &detail,
-            chevron(item),
+            chevron(m, item),
         );
         y += pitch;
     }
@@ -3536,10 +3572,20 @@ fn mapper_row(
     assets: &Assets,
     target: Target,
     y: f32,
+    app_id: Option<&str>,
     title: &str,
     detail: &str,
     chevron: bool,
 ) {
+    let app = app_id.and_then(|id| state.inventory.apps.iter().find(|app| app.id == id));
+    let icon = (app_id == Some(crate::platform::APP_ID)).then_some("luma-mark");
+    let offset = if app.is_some() {
+        80.
+    } else if icon.is_some() {
+        40.
+    } else {
+        0.
+    };
     let title = title
         .chars()
         .take(140)
@@ -3553,16 +3599,22 @@ fn mapper_row(
     let (title, _) = assets.fit_line(
         &title,
         text(20.8, 550, -0.02),
-        if detail.is_empty() { 1010. } else { 490. },
+        if detail.is_empty() {
+            1010. - offset
+        } else {
+            490.
+        },
         20.8,
     );
     let (detail, _) = assets.fit_line(
         &detail,
         text(18.4, 450, 0.),
-        mapper_detail_width(assets, &title) - 2.,
+        mapper_detail_width(assets, &title) - offset - 2.,
         18.4,
     );
-    Row::new(target, Rect::new(640., y, 1120., 60.), &title)
+    let mut row = Row::new(target, Rect::new(640., y, 1120., 60.), &title);
+    row.app = app;
+    row.icon(icon)
         .value((!detail.is_empty()).then_some(detail.as_str()))
         .chevron(chevron)
         .draw(out, state, assets);
@@ -4772,7 +4824,11 @@ fn web_access_settings(out: &mut Scene, state: &State, assets: &Assets, now: Off
     for (index, device) in state.web_devices.iter().enumerate() {
         let seen = device.last_seen.max(device.paired);
         let details = language.format(
-            "webDeviceDetails",
+            if device.verified {
+                "webDeviceDetails"
+            } else {
+                "webDeviceSaved"
+            },
             &[
                 ("paired", &timestamp(device.paired)),
                 ("seen", &timestamp(seen)),
@@ -5563,6 +5619,7 @@ fn keyboard(out: &mut Scene, state: &State, assets: &Assets) {
             TextField::GuestWifiPassword => language.t("guestWifiPassword"),
             TextField::Market(_) => language.t("marketSymbol"),
             TextField::StockSearch => language.t("stockSearch"),
+            TextField::MapperSearch => language.t("mapperSearch"),
         },
         Rect::new(389., 324., 1000., 44.),
         text(37.6, 500, -0.055).leading(1.1),

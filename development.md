@@ -131,9 +131,16 @@ backend. Avoid copying the whole SDK library directory or the TV's graphics driv
 ### Release binary size
 
 Release builds use full link-time optimization, one codegen unit and stripped symbols.
-The default speed-oriented optimization level is retained for rendering, image processing
-and on-demand glyph tessellation. Full LTO can increase release link time and memory use.
+`pnpm build` selects Thumb-2 instructions on Cortex-A9 and defaults to `opt-level = "z"`
+for webOS. The gnueabi calling convention and VFP baseline are unchanged. The font parser,
+glyph tessellator and fast preview JPEG encoder retain level 3. Desktop releases keep the
+default speed optimization. Full LTO can increase release link time and memory use.
 Panic unwinding is retained because Luna subscription callbacks recover from handler panics.
+
+`build.rs` compresses the translation catalog and companion HTML, CSS and JavaScript into
+Cargo's output directory. Translations decode once on first use; the companion workers
+decode individual assets on demand and send the original bytes. When adding a page asset,
+update both the build list and the explicit routes in `src/bundle.rs`.
 
 The runtime font parser enables only `std` and `variable-fonts`. Character maps, metrics,
 legacy `kern` tables and glyph outlines remain available, including variable-font outlines.
@@ -142,6 +149,8 @@ The renderer does not use glyph names or the optional OpenType/Apple shaping tab
 Compare sizes using the same pinned toolchain, target, features and build environment on
 both revisions. For TV measurements, run `pnpm build` with `WEBOS_NDK` set, then measure
 `target/armv7-unknown-linux-gnueabi/release/luma` and its siblings `luma-helper` and `luma-early` in bytes.
+For a speed comparison on TV, rebuild with `CARGO_PROFILE_RELEASE_OPT_LEVEL=3 pnpm build`
+and compare frame pacing, first use of new glyphs and companion preview latency.
 Desktop measurements use `cargo build --locked --release --package luma --package luma-tv-helper`
 and `target/release/`. Desktop results do not establish TV size or performance.
 
@@ -1688,6 +1697,9 @@ positions, keeping their configuration. Background thumbnails reserve their 16:9
 pairing and device management. The HTTP transport is unencrypted and intended for trusted
 networks. `web-devices.json` stores device IDs, key hashes, pairing and activity times and the
 last peer IP. Activity is checkpointed hourly or on address changes to limit flash writes.
+After a restart, saved entries show re-pairing guidance until the browser presents a valid
+cookie. An authenticated settings load renews the HttpOnly cookie. The TV cannot identify
+a browser by its name or IP when the cookie is missing.
 Keys expire after 90 days of inactivity. Revocation commits the new list before reporting
 success, closes matching sockets and invalidates queued work. Disabling access invalidates the
 current session generation without deleting device records. Wallpaper uploads are serialized
@@ -1824,6 +1836,11 @@ one base64-encoded JSON request and refuses uninstall. The companion receives on
 current menu and sends commands for that menu revision. Desktop previews share an
 in-memory store and never run mapped actions.
 
+During source discovery, OK finishes capture and opens **Choose by name** with OK selected.
+Back still cancels. Selecting an app saves through the editor’s current gesture and app rule.
+Undo keeps the previous binding local. The helper checks the full mapping digest under
+the shortcut lock so Undo cannot restore a second shortcut after reassignment. Configurable actions retain separate save and test controls.
+
 **Reset to defaults** in Remote → Settings requires a separate confirmation on either device.
 The paired command identifies only the current menu revision and reset row. Under the helper
 lock, Luma checks ownership and compares the current mapping digest, pointer and IR input
@@ -1837,8 +1854,9 @@ checks file ownership, validates any saved scripts and decides whether Luma can 
 `Status` checks remote ownership under the helper lock. An existing native or legacy
 mapper returns a conflict instead of opening its controller. **Check again** requests a
 fresh status after the user uninstalls the other mapper. A session-only conflict requires
-a full TV restart. The uninstall prompt points to **Disable mapper** when a startup
-script can be disabled, otherwise to **Check again**. Both interfaces show the affected
+a full TV restart. While the standalone package is installed, the helper withholds startup
+actions and rejects earlier confirmations. After uninstall, **Disable at startup** appears
+only when the helper can move the leftover scripts. Both interfaces show the affected
 filenames before confirmation. The helper checks their SHA-256 fingerprint under the lock
 and moves the scripts to a private backup directory. It never runs them.
 
@@ -1859,9 +1877,14 @@ If Luma’s mapper failed to start, its recovery controls are on the Remote page
 
 `pnpm screenshots --remote` captures setup, existing-mapper, running, inactive, discovery,
 restart-required and unknown-hook states using desktop-only `LUMA_TEST_MAPPER` fixtures.
-**Map Button** waits for a key. Desktop previews accept arrows, Return, digits,
+**Map button** waits for a key. Desktop previews accept arrows, Return, digits,
 R/G/Y/B or F1–F4 for color keys, Escape to cancel, or a scripted `button:blue` press.
 TV captures use the helper, not the desktop key mapping.
+
+Both app pickers use the launcher's visible inventory, including favorites and Live TV.
+Only launch targets include Luma. Filtering affects new choices and leaves stored rules
+intact. Each nested picker keeps its own search. The companion filters locally so the
+original revision and row index still identify the action on the TV.
 
 ## Remote button shortcut
 
@@ -1875,7 +1898,7 @@ The TV and paired **Settings → Remote** panels show **Open Luma with** only wh
 built-in mapper is running. Both use the same button list and call
 `luma-helper shortcut-setting status|off|BUTTON` through Homebrew Channel. This setting
 belongs to the TV and stays out of preference imports. **Off** clears the shortcut, not
-the mapper’s `66-luma-shortcut` boot hook. Stop the mapper in **Remote → Settings** before
+the mapper’s `66-luma-shortcut` boot hook. Choose **Remote → Settings → Disable mapper** before
 testing foreground commands. Keep legacy shortcut migration tests in sync with the hook format.
 
 The optional `luma-helper shortcut MODE BUTTON` process reads 16-byte ARM32 Linux input events.
