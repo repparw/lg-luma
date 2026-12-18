@@ -4772,11 +4772,7 @@ fn web_access_settings(out: &mut Scene, state: &State, assets: &Assets, now: Off
     for (index, device) in state.web_devices.iter().enumerate() {
         let seen = device.last_seen.max(device.paired);
         let details = language.format(
-            if device.verified {
-                "webDeviceDetails"
-            } else {
-                "webDeviceSaved"
-            },
+            "webDeviceDetails",
             &[
                 ("paired", &timestamp(device.paired)),
                 ("seen", &timestamp(seen)),

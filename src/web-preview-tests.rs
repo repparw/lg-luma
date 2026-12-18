@@ -13,7 +13,6 @@ fn context() -> (Context, mpsc::Receiver<Delivery>) {
     shared.settings.tv_remote = true;
     shared.catalog.tv_remote = crate::tv_remote::Status::Ready;
     shared.devices.push(Device {
-        verified: true,
         id: "phone".into(),
         name: "Phone".into(),
         hash: "".into(),

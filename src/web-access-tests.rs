@@ -62,7 +62,6 @@ fn cookie_must_match_a_stored_key_hash() {
     let mut devices = Shared {
         enabled: true,
         devices: vec![Device {
-            verified: false,
             id: "abc".into(),
             name: "Phone".into(),
             hash: key_hash("secret"),
@@ -244,12 +243,7 @@ fn pairs_once_and_then_changes_settings() {
 
     // Pairing is done; the page now works with the dialog closed.
     service.sync(true, false, &settings, &catalog);
-    service.shared.lock().unwrap().devices = load_devices(&path);
-    assert!(!service.devices()[0].verified);
-    let (status, headers, body) = get("/api/settings", &cookie);
-    assert!(headers.contains(&format!("Set-Cookie: {cookie}; Path=/; Max-Age=")));
-    assert!(service.devices()[0].verified);
-    assert!(!load_devices(&path)[0].verified);
+    let (status, _, body) = get("/api/settings", &cookie);
     assert!(body.contains("test failure"));
     let (tv_status, _, tv_body) = get("/api/tv-status", &cookie);
     assert_eq!(tv_status, 200);
