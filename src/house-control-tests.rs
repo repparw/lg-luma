@@ -443,3 +443,252 @@ fn widget_picker_gates_house_control_on_installed_app_inventory() {
     state.reconcile_focus();
     assert_ne!(state.focus, Target::AddWidget(HomeWidget::HouseControl));
 }
+#[test]
+fn service_tick_refresh_toggle_and_unavailable_bridge_against_mock_helper() {
+    use crate::house_control::{BRIDGE_CONFIG_FILENAME, HouseControl, Service};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 2048];
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    if let Some(header_end) = text.find("\r\n\r\n") {
+                        let content_length = text
+                            .split("\r\n")
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .or_else(|| line.strip_prefix("Content-Length:"))?
+                                    .trim()
+                                    .parse::<usize>()
+                                    .ok()
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= header_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    fn write_config(dir: &Path, endpoint: &str) {
+        std::fs::write(
+            dir.join(BRIDGE_CONFIG_FILENAME),
+            format!(
+                "{{\"endpoint\":\"{endpoint}\",\"bearer_token\":\"test-bearer-token-0123456789\"}}"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn state_body(light_on: bool, lights_on: u16) -> String {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        json!({
+            "version": 1,
+            "source": "homeassistant",
+            "homeName": "Mi casa",
+            "updatedAtMs": now_ms,
+            "lights": [
+                { "id": "pieza", "name": "Pieza", "on": light_on, "available": true }
+            ],
+            "lightsOn": lights_on,
+            "lightsTotal": 1,
+            "hasPreview": false,
+            "scenes": []
+        })
+        .to_string()
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "luma-hc-service-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let accept_listener = listener.try_clone().unwrap();
+    let hits_server = hits.clone();
+    let requests_server = requests.clone();
+    std::thread::spawn(move || {
+        for stream in accept_listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            let request = read_request(&mut stream);
+            let count = hits_server.fetch_add(1, Ordering::SeqCst);
+            requests_server.lock().unwrap().push(request.clone());
+            let (code, reason, body) = if count == 0 {
+                (
+                    503,
+                    "Service Unavailable",
+                    "{\"error\":\"backend_unavailable\"}".to_string(),
+                )
+            } else if request.starts_with("POST /v1/lights/pieza") {
+                (200, "OK", state_body(true, 1))
+            } else {
+                (200, "OK", state_body(false, 0))
+            };
+            let response = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    write_config(&dir, &format!("http://127.0.0.1:{port}"));
+    let mut preferences = Preferences::default();
+    preferences.house_control.enabled = true;
+    preferences.sanitize();
+    assert!(preferences.has_widget(HomeWidget::HouseControl));
+
+    let service = Service::new(dir.clone(), true);
+    let mut house = HouseControl::default();
+    let mut now = 1_800_000_000i64;
+    let tick = |house: &mut HouseControl, now: &mut i64| {
+        *now += 1;
+        house.tick(&service, &preferences, crate::state::Page::Home, true, *now);
+    };
+
+    // Phase A: first refresh hits a 503 from the helper -> Unavailable.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut unavailable_seen = false;
+    while Instant::now() < deadline {
+        tick(&mut house, &mut now);
+        if hits.load(Ordering::SeqCst) >= 1 && matches!(house.status(), Status::Unavailable { .. })
+        {
+            unavailable_seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(unavailable_seen, "expected Unavailable after a 503 helper");
+
+    // The doubled backoff suppresses further requests until it elapses.
+    for _ in 0..5 {
+        tick(&mut house, &mut now);
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "no re-request before the backoff elapses"
+    );
+
+    // Phase B: a later refresh succeeds and lands a sanitized snapshot.
+    now += 10_000;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && house.snapshot().is_none() {
+        tick(&mut house, &mut now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let snapshot = house.snapshot().expect("expected Ready after a 200 helper");
+    assert_eq!(snapshot.home_name.as_deref(), Some("Mi casa"));
+    assert_eq!(snapshot.lights.len(), 1);
+    assert_eq!(snapshot.lights[0].id, "pieza");
+    assert!(!snapshot.lights[0].on && snapshot.lights[0].available);
+    assert!(house.last_error().is_none());
+
+    // Phase C: a helper that stopped accepting connections degrades to
+    // Unavailable without touching the mock again.
+    let before = hits.load(Ordering::SeqCst);
+    write_config(&dir, "http://127.0.0.1:1");
+    now += 10_000;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut dead_seen = false;
+    while Instant::now() < deadline {
+        tick(&mut house, &mut now);
+        if matches!(
+            house.status(),
+            Status::Unavailable {
+                reason_key: "houseControlUnavailable"
+            }
+        ) {
+            dead_seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(dead_seen, "expected Unavailable after the helper died");
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+
+    // Phase D: restoring the helper and toggling a light performs exactly one
+    // explicit on/off POST and applies the authoritative confirmation.
+    write_config(&dir, &format!("http://127.0.0.1:{port}"));
+    now += 10_000;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && house.snapshot().is_none() {
+        tick(&mut house, &mut now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(house.snapshot().is_some(), "expected Ready after restoring");
+    assert_eq!(house.queue_light_toggle("pieza"), Ok(true));
+    assert!(house.is_light_pending("pieza"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && house.is_light_pending("pieza") {
+        tick(&mut house, &mut now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!house.is_light_pending("pieza"), "toggle never confirmed");
+    let snapshot = house.snapshot().unwrap();
+    assert!(snapshot.lights[0].on);
+    assert_eq!(snapshot.lights_on, 1);
+    assert!(house.last_error().is_none());
+
+    let logged = requests.lock().unwrap();
+    let gets = logged
+        .iter()
+        .filter(|request| request.starts_with("GET /v1/state"))
+        .count();
+    assert!(gets >= 2, "expected repeated state refreshes, got {gets}");
+    let posts = logged
+        .iter()
+        .filter(|request| request.starts_with("POST /v1/lights/pieza"))
+        .count();
+    assert_eq!(posts, 1, "toggle must be a single explicit POST");
+    let post = logged
+        .iter()
+        .find(|request| request.starts_with("POST /v1/lights/pieza"))
+        .unwrap();
+    let post_lower = post.to_ascii_lowercase();
+    assert!(
+        post_lower.contains("authorization: bearer test-bearer-token-0123456789"),
+        "POST missing the widget bearer header: {post}"
+    );
+    assert!(post.contains("\"on\":true"));
+    for request in logged.iter() {
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer"),
+            "request missing the widget bearer header: {request}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
