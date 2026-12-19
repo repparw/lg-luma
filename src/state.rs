@@ -126,6 +126,7 @@ pub enum Target {
     ShortcutIcon,
     SaveShortcut,
     HomeShortcut(String),
+    LuaAction(u32, String),
     ConfigureWidget(HomeWidget),
     LuaSize(u32),
     LuaField(u32, usize),
@@ -370,6 +371,7 @@ pub enum Effect {
     },
     /// Fire-and-forget HTTP request for a custom tile, off the SDL thread.
     FireWebhook(CustomTile),
+    FireWidgetAction(u32, CustomTile),
     Quit,
     Weather(weather::Command),
     ButtonMapper(bool),
@@ -392,6 +394,8 @@ pub struct State {
     pub stock_search: crate::markets::StockSearch,
     pub markets: crate::markets::Markets,
     pub lua_cards: crate::widgets::Cards,
+    lua_action_bindings: crate::widget_actions::Bindings,
+    lua_action_pending: std::collections::BTreeSet<u32>,
     pub builtin_cards: crate::widgets::Builtins,
     pub page: Page,
     pub focus: Target,
@@ -515,6 +519,8 @@ impl State {
             weather: weather::Weather::default(),
             markets: crate::markets::Markets::default(),
             lua_cards: Default::default(),
+            lua_action_bindings: crate::widget_actions::Bindings::load(),
+            lua_action_pending: Default::default(),
             builtin_cards: Default::default(),
             stock_search: Default::default(),
             active_weather: HomeWidget::Weather,
@@ -1272,7 +1278,39 @@ impl State {
         None
     }
 
+    pub fn lua_action_tile(&self, id: u32, action: &str) -> Option<&CustomTile> {
+        let installed = self.preferences.lua_widgets.get(&id)?;
+        let card = self.lua_cards.get(&id)?;
+        if !self.preferences.has_widget(HomeWidget::Lua(id))
+            || card.failed
+            || card.revision != installed.revision
+        {
+            return None;
+        }
+        crate::widget_actions::resolve(
+            &self.lua_action_bindings,
+            &self.preferences.custom_tiles,
+            id,
+            &installed.revision,
+            &card.rows,
+            action,
+        )
+    }
+
+    pub fn lua_action_finished(&mut self, id: u32) {
+        self.lua_action_pending.remove(&id);
+    }
+
+    pub fn lua_action_pending(&self, id: u32) -> bool {
+        self.lua_action_pending.contains(&id)
+    }
+
     pub fn reconcile_focus(&mut self) {
+        if let Target::LuaAction(id, action) = &self.focus
+            && self.lua_action_tile(*id, action).is_none()
+        {
+            self.focus = self.first_content();
+        }
         if let Target::HomeShortcut(id) = &self.focus
             && !self.preferences.shortcut_visible(id)
         {
@@ -3027,7 +3065,7 @@ impl State {
     fn navigate_home_widgets(&mut self, direction: Direction, controls: &[Control]) -> bool {
         if !controls
             .iter()
-            .any(|c| matches!(c.target, Target::HomeShortcut(_)))
+            .any(|c| matches!(c.target, Target::HomeShortcut(_) | Target::LuaAction(..)))
         {
             return false;
         }
@@ -3037,7 +3075,10 @@ impl State {
         let (x, y) = current.rect.center();
         let inside = matches!(
             self.focus,
-            Target::HomeShortcut(_) | Target::WeatherConfigure | Target::ConfigureWidget(_)
+            Target::HomeShortcut(_)
+                | Target::LuaAction(..)
+                | Target::WeatherConfigure
+                | Target::ConfigureWidget(_)
         );
         if !inside
             && !matches!(
@@ -3056,7 +3097,10 @@ impl State {
             .filter(|c| {
                 matches!(
                     c.target,
-                    Target::HomeShortcut(_) | Target::WeatherConfigure | Target::ConfigureWidget(_)
+                    Target::HomeShortcut(_)
+                        | Target::LuaAction(..)
+                        | Target::WeatherConfigure
+                        | Target::ConfigureWidget(_)
                 )
             })
             .filter_map(|c| {
@@ -4103,12 +4147,16 @@ impl State {
         vec![Effect::Save]
     }
 
-    fn send_tile(&mut self, tile: CustomTile) -> Vec<Effect> {
+    fn notify_tile_sending(&mut self, tile: &CustomTile) {
         self.notify(
             self.preferences
                 .language
                 .format("tileSending", &[("tile", &tile.title)]),
         );
+    }
+
+    fn send_tile(&mut self, tile: CustomTile) -> Vec<Effect> {
+        self.notify_tile_sending(&tile);
         vec![Effect::FireWebhook(tile)]
     }
 
@@ -4211,6 +4259,17 @@ impl State {
         }
         self.dirty = true;
         match self.focus.clone() {
+            Target::LuaAction(id, action) => {
+                if self.page == Page::Home
+                    && self.overlay.is_none()
+                    && !self.lua_action_pending(id)
+                    && let Some(tile) = self.lua_action_tile(id, &action).cloned()
+                {
+                    self.lua_action_pending.insert(id);
+                    self.notify_tile_sending(&tile);
+                    return vec![Effect::FireWidgetAction(id, tile)];
+                }
+            }
             Target::HomeShortcut(id) => {
                 if self.page == Page::Home
                     && self.overlay.is_none()
@@ -5379,5 +5438,81 @@ impl State {
             self.focus = self.first_content();
         }
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod lua_action_tests {
+    use super::*;
+    use luma_widget_runtime::Source;
+    use serde_json::json;
+
+    #[test]
+    fn remote_navigation_is_inert_and_ok_emits_one_approved_action() {
+        let source = Source {
+            code: r#"return {name="Test", size={2,1}, render=function(ctx)
+                return ui.column {ui.actionRow("desk")}
+            end}"#
+                .into(),
+            ..Source::default()
+        };
+        let (manifest, rows) = source.run(&json!({}), &json!({})).unwrap();
+        let mut state = State::new(Preferences::default());
+        state.preferences.lua_widgets.insert(
+            7,
+            crate::widgets::Installed {
+                revision: "r1".into(),
+                manifest,
+                source,
+                enabled: true,
+                position: WidgetPosition::default(),
+            },
+        );
+        state.preferences.custom_tiles.push(CustomTile {
+            id: "test".into(),
+            url: "http://192.168.0.2/mock".into(),
+            ..Default::default()
+        });
+        state.lua_action_bindings = crate::widget_actions::Bindings::parse(
+            br#"[{"widget":7,"revision":"r1","action":"desk","endpoint_id":"test",
+                  "url":"http://192.168.0.2/mock","method":"POST"}]"#,
+        )
+        .unwrap();
+        state.lua_cards.insert(
+            7,
+            crate::widgets::Card {
+                revision: "r1".into(),
+                rows,
+                ..Default::default()
+            },
+        );
+        let target = Target::LuaAction(7, "desk".into());
+        state.focus = Target::SettingsMenu;
+        let controls = [
+            Control {
+                target: state.focus.clone(),
+                rect: Rect::new(20., 10., 80., 30.),
+                scrollable: false,
+            },
+            Control {
+                target: target.clone(),
+                rect: Rect::new(20., 120., 80., 30.),
+                scrollable: false,
+            },
+        ];
+        assert!(state.navigate_home_widgets(Direction::Down, &controls));
+        assert_eq!(state.focus, target);
+        assert!(!state.lua_action_pending(7));
+        assert!(matches!(
+            state.activate().as_slice(),
+            [Effect::FireWidgetAction(7, tile)] if tile.id == "test"
+        ));
+        assert!(state.activate().is_empty());
+        state.lua_action_finished(7);
+        state.lua_cards.get_mut(&7).unwrap().failed = true;
+        assert!(state.activate().is_empty());
+        state.lua_cards.get_mut(&7).unwrap().failed = false;
+        state.lua_cards.get_mut(&7).unwrap().revision = "old".into();
+        assert!(state.activate().is_empty());
     }
 }

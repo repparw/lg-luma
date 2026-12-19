@@ -369,3 +369,63 @@ fn parse_lines(card: Table, depth: usize, budget: &mut usize) -> mlua::Result<Ve
     }
     Ok(lines)
 }
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn run(body: &str) -> Result<Vec<Line>, String> {
+        Source {
+            code: format!(
+                r#"return {{name="Test", size={{2,1}}, refresh=60,
+                render=function(ctx) return ui.column {{ {body} }} end}}"#
+            ),
+            ..Source::default()
+        }
+        .run(&json!({}), &json!({}))
+        .map(|(_, rows)| rows)
+    }
+
+    #[test]
+    fn action_row_decodes_with_alias_width_and_disabled_state() {
+        let rows = run(r#"ui.actionRow("desk", {label="Desk light", width=150, disabled=true})"#)
+            .unwrap();
+        let [Line::Row(row)] = rows.as_slice() else { panic!("expected row") };
+        assert_eq!(row.action.as_deref(), Some("desk"));
+        assert_eq!(row.action_width, Some(150.));
+        assert!(row.action_disabled);
+        assert_eq!(row.items[0].value, "Desk light");
+
+        let rows = run(r#"ui.row {ui.text("Display only")}"#).unwrap();
+        let [Line::Row(row)] = rows.as_slice() else { panic!("expected row") };
+        assert!(row.action.is_none());
+    }
+
+    #[test]
+    fn house_control_example_renders_four_rows_and_an_image() {
+        let source = Source {
+            code: include_str!("../../examples/widgets/house-control-actions.lua").into(),
+            ..Source::default()
+        };
+        let (_, rows) = source
+            .run_with(
+                &json!({}),
+                &json!({}),
+                &json!({"feeds":{"lights":{"bedroom-light":{"available":true}}}}),
+            )
+            .unwrap();
+        let [Line::Row(bedroom), Line::Row(kitchen), Line::Row(closet), Line::Row(bathroom), Line::Row(image)] =
+            rows.as_slice() else { panic!("expected controls and floor plan") };
+        assert!(!bedroom.action_disabled);
+        assert!(kitchen.action_disabled && closet.action_disabled && bathroom.action_disabled);
+        assert_eq!(image.items[0].kind, "image");
+    }
+
+    #[test]
+    fn action_alias_cannot_be_a_url_or_an_unbounded_value() {
+        assert!(run(r#"ui.actionRow("https://example.com/endpoint")"#).is_err());
+        assert!(run(r#"ui.actionRow("this-name-is-over-the-thirty-two-character-limit")"#).is_err());
+        assert!(run(r#"ui.actionRow("desk", {width=0})"#).is_err());
+    }
+}

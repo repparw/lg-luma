@@ -191,3 +191,34 @@ elapsed-time budgets every 1,000 instructions (about 200,000 instructions or
 `assert`, `ipairs`, `pairs`, `next`, `tonumber`, `tostring`, `type`, `math`,
 `table.insert` and basic string operations including `string.format`.
 No loaders, bytecode, file access, sockets, OS, debug or TV APIs.
+
+### Experimental local action rows
+
+`ui.actionRow("desk-light", { label = "Desk light", disabled = false, width = 180 })`
+creates a top-level row. An unbound or disabled row is display-only. The owner
+binds the action name to an existing Invoke Endpoint; the approved endpoint's
+title is the button label. Nested rows cannot invoke actions, and duplicated
+action names are not actionable. Select the row and press OK to invoke the
+endpoint. A successful response requests a widget refresh.
+
+For the local prototype, set `LUMA_LOCAL_WIDGET_ACTIONS` in Luma's process
+environment to the path of a private `0600` JSON file. This file stays on the TV
+and is not read from a paired-device request, installed widget, or Lua feed.
+Example for a disposable LAN mock endpoint:
+
+```json
+[
+  {
+    "widget": 7,
+    "revision": "installed-revision",
+    "action": "desk-light",
+    "endpoint_id": "existing-endpoint-id",
+    "url": "http://192.168.0.2/mock",
+    "method": "POST"
+  }
+]
+```
+
+Use the installed widget's numeric slot and revision. The URL and method must
+match the existing endpoint. Keep this file out of widget exports and version
+control; endpoint URLs can include secrets. No actions run unless configured.
