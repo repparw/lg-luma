@@ -704,18 +704,37 @@ impl HouseControl {
         Ok((id, target_on))
     }
 
+    fn apply_ready_snapshot(&mut self, snapshot: Snapshot) -> bool {
+        self.backoff_secs = BRIDGE_REFRESH_SECS;
+        let sanitized = snapshot.sanitized();
+        if let Status::Ready(current) = &self.status
+            && let Some(current_ts) = current.updated_at_ms
+            && sanitized
+                .updated_at_ms
+                .is_none_or(|incoming_ts| incoming_ts < current_ts)
+        {
+            return false;
+        }
+        let next_status = Status::Ready(sanitized);
+        if self.status != next_status {
+            self.status = next_status;
+            self.last_error = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn apply_light_command_result(
         &mut self,
         light_id: &str,
         result: Result<Status, &'static str>,
     ) -> bool {
-        let _ = self.pending_lights.remove(light_id);
+        let cleared_pending = self.pending_lights.remove(light_id);
         match result {
             Ok(Status::Ready(snapshot)) => {
-                self.status = Status::Ready(snapshot.sanitized());
-                self.last_error = None;
-                self.backoff_secs = BRIDGE_REFRESH_SECS;
-                true
+                let updated = self.apply_ready_snapshot(snapshot);
+                cleared_pending || updated
             }
             Ok(Status::Unavailable { reason_key }) => {
                 self.last_error = Some(reason_key);
@@ -753,14 +772,9 @@ impl HouseControl {
             match response {
                 WorkerResponse::Refreshed(next_status) => {
                     self.pending_refresh = false;
-                    match &next_status {
-                        Status::Ready(_) => {
-                            self.backoff_secs = BRIDGE_REFRESH_SECS;
-                            if self.status != next_status {
-                                self.status = next_status;
-                                self.last_error = None;
-                                changed = true;
-                            }
+                    match next_status {
+                        Status::Ready(snapshot) => {
+                            changed |= self.apply_ready_snapshot(snapshot);
                         }
                         Status::Unavailable { .. } => {
                             self.backoff_secs =
@@ -807,5 +821,10 @@ impl HouseControl {
             }
             Status::Unavailable { reason_key } => Status::Unavailable { reason_key },
         };
+    }
+
+    #[cfg(test)]
+    pub fn backoff_secs(&self) -> i64 {
+        self.backoff_secs
     }
 }
