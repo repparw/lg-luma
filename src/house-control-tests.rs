@@ -692,3 +692,932 @@ fn service_tick_refresh_toggle_and_unavailable_bridge_against_mock_helper() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod convergence_harness {
+    use super::*;
+    use crate::house_control::{BRIDGE_CONFIG_FILENAME, HouseControl, Service};
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    pub const TEST_BEARER: &str = "test-bearer-token-0123456789";
+
+    #[derive(Clone, Debug)]
+    pub struct RecordedRequest {
+        pub method: String,
+        pub path: String,
+        pub authorization: Option<String>,
+        pub body: String,
+    }
+
+    pub struct HeldGate {
+        arrived: mpsc::Receiver<RecordedRequest>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl HeldGate {
+        pub fn wait_arrived(&self) -> RecordedRequest {
+            self.arrived
+                .recv_timeout(Duration::from_secs(3))
+                .expect("timed out waiting for mock bridge request")
+        }
+
+        pub fn release(self) {
+            let _ = self.release.send(());
+        }
+    }
+
+    enum ScriptAction {
+        Reply {
+            status: u16,
+            reason: &'static str,
+            body: String,
+        },
+        Hold {
+            arrived: mpsc::Sender<RecordedRequest>,
+            release: mpsc::Receiver<()>,
+            status: u16,
+            reason: &'static str,
+            body: String,
+        },
+        DropConnection,
+    }
+
+    pub struct MockBridge {
+        addr: SocketAddr,
+        script: Arc<Mutex<VecDeque<ScriptAction>>>,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockBridge {
+        pub fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let script: Arc<Mutex<VecDeque<ScriptAction>>> = Arc::new(Mutex::new(VecDeque::new()));
+            let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let script_bg = script.clone();
+            let requests_bg = requests.clone();
+            let stop_bg = stop.clone();
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else {
+                        break;
+                    };
+                    let Some(recorded) = parse_request(&mut stream) else {
+                        continue;
+                    };
+                    requests_bg.lock().unwrap().push(recorded.clone());
+                    let action =
+                        script_bg
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or(ScriptAction::Reply {
+                                status: 503,
+                                reason: "Service Unavailable",
+                                body: "{\"error\":\"unscripted\"}".to_string(),
+                            });
+                    match action {
+                        ScriptAction::Reply {
+                            status,
+                            reason,
+                            body,
+                        } => write_http_response(&mut stream, status, reason, &body),
+                        ScriptAction::Hold {
+                            arrived,
+                            release,
+                            status,
+                            reason,
+                            body,
+                        } => {
+                            let _ = arrived.send(recorded);
+                            let _ = release.recv_timeout(Duration::from_secs(3));
+                            write_http_response(&mut stream, status, reason, &body);
+                        }
+                        ScriptAction::DropConnection => {
+                            drop(stream);
+                        }
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                script,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        pub fn endpoint(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        pub fn push_reply(&self, status: u16, reason: &'static str, body: impl Into<String>) {
+            self.script.lock().unwrap().push_back(ScriptAction::Reply {
+                status,
+                reason,
+                body: body.into(),
+            });
+        }
+
+        pub fn push_hold(
+            &self,
+            status: u16,
+            reason: &'static str,
+            body: impl Into<String>,
+        ) -> HeldGate {
+            let (arrived_tx, arrived_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            self.script.lock().unwrap().push_back(ScriptAction::Hold {
+                arrived: arrived_tx,
+                release: release_rx,
+                status,
+                reason,
+                body: body.into(),
+            });
+            HeldGate {
+                arrived: arrived_rx,
+                release: release_tx,
+            }
+        }
+
+        pub fn push_drop(&self) {
+            self.script
+                .lock()
+                .unwrap()
+                .push_back(ScriptAction::DropConnection);
+        }
+
+        pub fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        pub fn request_count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+
+        pub fn assert_all_authorized(&self) {
+            let expected = format!("Bearer {TEST_BEARER}");
+            for req in self.requests() {
+                assert_eq!(
+                    req.authorization.as_deref(),
+                    Some(expected.as_str()),
+                    "missing/invalid bearer auth on {} {}",
+                    req.method,
+                    req.path
+                );
+            }
+        }
+    }
+
+    impl Drop for MockBridge {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub struct TempBridgeDir {
+        path: PathBuf,
+    }
+
+    impl TempBridgeDir {
+        pub fn new(label: &str, endpoint: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "luma-hc-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            let dir = Self { path };
+            dir.write_endpoint(endpoint);
+            dir
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub fn write_endpoint(&self, endpoint: &str) {
+            std::fs::write(
+                self.path.join(BRIDGE_CONFIG_FILENAME),
+                format!("{{\"endpoint\":\"{endpoint}\",\"bearer_token\":\"{TEST_BEARER}\"}}"),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for TempBridgeDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    pub fn enabled_preferences() -> Preferences {
+        let mut preferences = Preferences::default();
+        preferences.house_control.enabled = true;
+        preferences.sanitize();
+        preferences
+    }
+
+    pub fn fresh_base_ms() -> i64 {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        now_ms - 10_000
+    }
+
+    pub fn state_json(updated_at_ms: i64, lights: &[(&str, &str, bool, bool)]) -> String {
+        let lights_on = lights.iter().filter(|l| l.2 && l.3).count();
+        let items: Vec<_> = lights
+            .iter()
+            .map(|(id, name, on, available)| {
+                json!({ "id": id, "name": name, "on": on, "available": available })
+            })
+            .collect();
+        json!({
+            "version": 1,
+            "source": "homeassistant",
+            "homeName": "Mi casa",
+            "updatedAtMs": updated_at_ms,
+            "lights": items,
+            "lightsOn": lights_on,
+            "lightsTotal": lights.len(),
+            "hasPreview": false,
+            "scenes": []
+        })
+        .to_string()
+    }
+
+    pub fn poll_until(
+        house: &mut HouseControl,
+        service: &Service,
+        preferences: &Preferences,
+        now: i64,
+        condition: impl Fn(&HouseControl) -> bool,
+        context: &str,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            house.tick(service, preferences, crate::state::Page::Home, true, now);
+            if condition(house) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out waiting for condition: {context}");
+    }
+
+    fn parse_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos);
+                        let headers = String::from_utf8_lossy(&bytes[..pos]);
+                        content_length = headers
+                            .split("\r\n")
+                            .skip(1)
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                    if let Some(end) = header_end
+                        && bytes.len() >= end + 4 + content_length
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let end = header_end?;
+        let head = String::from_utf8_lossy(&bytes[..end]);
+        let mut lines = head.split("\r\n");
+        let mut req_line = lines.next()?.split_whitespace();
+        let method = req_line.next()?.to_owned();
+        let path = req_line.next()?.to_owned();
+        let authorization = lines.find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().to_owned())
+        });
+        let body_start = end + 4;
+        let body_end = (body_start + content_length).min(bytes.len());
+        let body = String::from_utf8_lossy(&bytes[body_start..body_end]).into_owned();
+        Some(RecordedRequest {
+            method,
+            path,
+            authorization,
+            body,
+        })
+    }
+
+    fn write_http_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+#[test]
+fn delayed_bridge_reply_enforces_doubled_backoff_and_rejects_stale_response() {
+    use crate::house_control::{HouseControl, Service};
+    use convergence_harness::{
+        MockBridge, TempBridgeDir, enabled_preferences, fresh_base_ms, poll_until, state_json,
+    };
+
+    let bridge = MockBridge::start();
+    let dir = TempBridgeDir::new("delayed", &bridge.endpoint());
+    let preferences = enabled_preferences();
+    let service = Service::new(dir.path().to_path_buf(), true);
+    let mut house = HouseControl::default();
+    let mut now = 1_800_000_000i64;
+    let base_ms = fresh_base_ms();
+
+    // 1. Establish initial Ready state so transitioning to Unavailable proves the delayed 503 landed.
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(base_ms, &[("pieza", "Pieza", false, true)]),
+    );
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.snapshot().is_some(),
+        "initial Ready before delayed 503",
+    );
+    assert_eq!(bridge.request_count(), 1);
+
+    // 2. Hold next GET /v1/state past the 5s backoff window, then reply 503.
+    let delayed_503 = bridge.push_hold(
+        503,
+        "Service Unavailable",
+        "{\"error\":\"backend_unavailable\"}",
+    );
+    now += 6;
+    house.tick(&service, &preferences, crate::state::Page::Home, true, now);
+    let req2 = delayed_503.wait_arrived();
+    assert_eq!(req2.method, "GET");
+    assert_eq!(req2.path, "/v1/state");
+
+    // Advance past the 5s poll window while still in flight: no duplicate request.
+    now += 20;
+    for _ in 0..3 {
+        now += 1;
+        house.tick(&service, &preferences, crate::state::Page::Home, true, now);
+    }
+    assert_eq!(bridge.request_count(), 2);
+
+    // Release delayed 503 and verify doubled 10s backoff is enforced from arrival time.
+    delayed_503.release();
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| matches!(h.status(), Status::Unavailable { .. }) && h.pending_light_count() == 0,
+        "delayed 503 applied",
+    );
+    for _ in 0..9 {
+        now += 1;
+        house.tick(&service, &preferences, crate::state::Page::Home, true, now);
+    }
+    assert_eq!(
+        bridge.request_count(),
+        2,
+        "delayed 503 must enforce doubled 10s backoff before retrying"
+    );
+
+    // 3. Once backoff elapses, a fresh snapshot lands (pieza ON at base_ms + 2000).
+    let ts_new = base_ms + 2_000;
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(ts_new, &[("pieza", "Pieza", true, true)]),
+    );
+    now += 2;
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.snapshot().is_some(),
+        "fresh Ready after backoff",
+    );
+    assert_eq!(bridge.request_count(), 3);
+    assert!(house.snapshot().unwrap().lights[0].on);
+    assert_eq!(house.snapshot().unwrap().lights_on, 1);
+
+    // 4. A subsequent delayed GET returns an older snapshot (pieza OFF at base_ms + 1000).
+    let ts_old = base_ms + 1_000;
+    let stale_gate = bridge.push_hold(
+        200,
+        "OK",
+        state_json(ts_old, &[("pieza", "Pieza", false, true)]),
+    );
+    now += 6;
+    house.tick(&service, &preferences, crate::state::Page::Home, true, now);
+    let req4 = stale_gate.wait_arrived();
+    assert_eq!(req4.path, "/v1/state");
+    stale_gate.release();
+
+    // Trigger a follow-up request once the stale reply has been drained to prove it was processed.
+    let probe_gate = bridge.push_hold(
+        200,
+        "OK",
+        state_json(ts_new, &[("pieza", "Pieza", true, true)]),
+    );
+    let probe_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < probe_deadline && bridge.request_count() < 5 {
+        now += 6;
+        house.tick(&service, &preferences, crate::state::Page::Home, true, now);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        bridge.request_count() >= 5,
+        "follow-up refresh confirms stale reply was drained"
+    );
+    let _ = probe_gate.wait_arrived();
+    probe_gate.release();
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.snapshot().and_then(|s| s.updated_at_ms) == Some(ts_new),
+        "probe drained",
+    );
+
+    let snap = house.snapshot().unwrap();
+    assert!(snap.lights[0].on, "stale delayed reply rolled back light");
+    assert_eq!(snap.lights_on, 1);
+    assert_eq!(snap.updated_at_ms, Some(ts_new));
+    assert_eq!(house.pending_light_count(), 0);
+    assert!(house.last_error().is_none());
+    bridge.assert_all_authorized();
+}
+
+#[test]
+fn out_of_order_snapshot_and_toggle_confirmations_never_roll_back_newer_state() {
+    use crate::house_control::{HouseControl, Service};
+    use convergence_harness::{
+        MockBridge, TempBridgeDir, enabled_preferences, fresh_base_ms, poll_until, state_json,
+    };
+
+    let bridge = MockBridge::start();
+    let dir = TempBridgeDir::new("out-of-order", &bridge.endpoint());
+    let preferences = enabled_preferences();
+    let service = Service::new(dir.path().to_path_buf(), true);
+    let mut house = HouseControl::default();
+    let mut now = 1_800_000_000i64;
+    let base_ms = fresh_base_ms();
+
+    // Initial state: both lights OFF at ts = base_ms.
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(
+            base_ms,
+            &[
+                ("pieza", "Pieza", false, true),
+                ("cocina", "Cocina", false, true),
+            ],
+        ),
+    );
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.snapshot().is_some(),
+        "initial Ready snapshot",
+    );
+
+    // Toggle pieza ON -> confirmed at ts = base_ms + 2000.
+    let ts_toggle_pieza = base_ms + 2_000;
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(
+            ts_toggle_pieza,
+            &[
+                ("pieza", "Pieza", true, true),
+                ("cocina", "Cocina", false, true),
+            ],
+        ),
+    );
+    assert_eq!(house.queue_light_toggle("pieza"), Ok(true));
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| !h.is_light_pending("pieza"),
+        "pieza toggle confirmed",
+    );
+    assert!(house.snapshot().unwrap().lights[0].on);
+    assert_eq!(house.pending_light_count(), 0);
+
+    // Older background snapshot (ts = base_ms + 1000, pieza OFF) arrives after confirmation.
+    let stale_refresh = bridge.push_hold(
+        200,
+        "OK",
+        state_json(
+            base_ms + 1_000,
+            &[
+                ("pieza", "Pieza", false, true),
+                ("cocina", "Cocina", false, true),
+            ],
+        ),
+    );
+    now += 6;
+    house.tick(&service, &preferences, crate::state::Page::Home, true, now);
+    assert_eq!(stale_refresh.wait_arrived().path, "/v1/state");
+    stale_refresh.release();
+
+    // Queue toggle on cocina whose confirmation carries an older timestamp (ts = base_ms + 1500)
+    // with pieza OFF; pending clears without rolling back pieza.
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(
+            base_ms + 1_500,
+            &[
+                ("pieza", "Pieza", false, true),
+                ("cocina", "Cocina", true, true),
+            ],
+        ),
+    );
+    assert_eq!(house.queue_light_toggle("cocina"), Ok(true));
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| !h.is_light_pending("cocina"),
+        "older cocina confirmation drained",
+    );
+    let snap = house.snapshot().unwrap();
+    assert!(
+        snap.lights[0].on,
+        "older snapshot or toggle confirmation rolled back pieza"
+    );
+    assert_eq!(snap.updated_at_ms, Some(ts_toggle_pieza));
+    assert_eq!(house.pending_light_count(), 0);
+
+    // Authoritative newer snapshot (ts = base_ms + 3000) converges both lights ON.
+    let ts_final = base_ms + 3_000;
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(
+            ts_final,
+            &[
+                ("pieza", "Pieza", true, true),
+                ("cocina", "Cocina", true, true),
+            ],
+        ),
+    );
+    now += 6;
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.snapshot().and_then(|s| s.updated_at_ms) == Some(ts_final),
+        "final authoritative convergence",
+    );
+    let snap = house.snapshot().unwrap();
+    assert!(snap.lights[0].on && snap.lights[1].on);
+    assert_eq!(snap.lights_on, 2);
+    assert_eq!(house.pending_light_count(), 0);
+    assert!(house.last_error().is_none());
+    bridge.assert_all_authorized();
+}
+
+#[test]
+fn bridge_reconnect_recovery_clears_unavailable_stale_error_and_pending_state() {
+    use crate::house_control::{HouseControl, Service};
+    use convergence_harness::{
+        MockBridge, TempBridgeDir, enabled_preferences, fresh_base_ms, poll_until, state_json,
+    };
+
+    let bridge = MockBridge::start();
+    let dir = TempBridgeDir::new("reconnect", &bridge.endpoint());
+    let preferences = enabled_preferences();
+    let service = Service::new(dir.path().to_path_buf(), true);
+    let mut house = HouseControl::default();
+    let mut now = 1_800_000_000i64;
+    let base_ms = fresh_base_ms();
+
+    // 1. Initial Ready snapshot (pieza OFF).
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(base_ms, &[("pieza", "Pieza", false, true)]),
+    );
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.snapshot().is_some(),
+        "initial Ready",
+    );
+
+    // 2. Toggle fails via dropped connection -> clears pending, records last_error, preserves state.
+    bridge.push_drop();
+    assert_eq!(house.queue_light_toggle("pieza"), Ok(true));
+    assert!(house.is_light_pending("pieza"));
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| !h.is_light_pending("pieza"),
+        "dropped toggle settled",
+    );
+    assert_eq!(house.last_error(), Some("houseControlCommandFailed"));
+    assert_eq!(house.pending_light_count(), 0);
+    assert!(!house.snapshot().unwrap().lights[0].on);
+
+    // 3. Subsequent refresh also drops -> transitions into Status::Unavailable.
+    bridge.push_drop();
+    now += 6;
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| matches!(h.status(), Status::Unavailable { .. }),
+        "bridge drop -> Unavailable",
+    );
+    assert_eq!(house.last_error(), Some("houseControlCommandFailed"));
+
+    // 4. Bridge recovers after backoff -> clears Unavailable, last_error, and shows fresh state.
+    let ts_recovered = base_ms + 2_000;
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(ts_recovered, &[("pieza", "Pieza", true, true)]),
+    );
+    now += 11;
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.snapshot().is_some(),
+        "recovered Ready after reconnect",
+    );
+    assert!(house.last_error().is_none());
+    assert_eq!(house.pending_light_count(), 0);
+    assert!(house.snapshot().unwrap().lights[0].on);
+    assert_eq!(house.snapshot().unwrap().lights_on, 1);
+
+    // 5. A failed toggle followed by an identical healthy refresh must also clear stale last_error.
+    bridge.push_reply(500, "Internal Server Error", "{\"error\":\"ha_timeout\"}");
+    assert_eq!(house.queue_light_toggle("pieza"), Ok(false));
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| !h.is_light_pending("pieza"),
+        "500 toggle settled",
+    );
+    assert_eq!(house.last_error(), Some("houseControlCommandFailed"));
+    assert!(house.snapshot().unwrap().lights[0].on);
+
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(ts_recovered, &[("pieza", "Pieza", true, true)]),
+    );
+    now += 6;
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.last_error().is_none(),
+        "identical healthy refresh cleared stale last_error",
+    );
+    assert!(house.snapshot().unwrap().lights[0].on);
+    assert_eq!(house.snapshot().unwrap().lights_on, 1);
+    assert_eq!(house.pending_light_count(), 0);
+    bridge.assert_all_authorized();
+}
+
+#[test]
+fn rapid_repeated_ok_presses_dedupe_pending_handle_superseded_and_multi_light_burst() {
+    use crate::house_control::{HouseControl, Service};
+    use convergence_harness::{
+        MockBridge, TempBridgeDir, enabled_preferences, fresh_base_ms, poll_until, state_json,
+    };
+
+    let bridge = MockBridge::start();
+    let dir = TempBridgeDir::new("rapid-toggle", &bridge.endpoint());
+    let preferences = enabled_preferences();
+    let service = Service::new(dir.path().to_path_buf(), true);
+    let mut house = HouseControl::default();
+    let now = 1_800_000_000i64;
+    let base_ms = fresh_base_ms();
+
+    // 1. Initial 4-light snapshot (all OFF).
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(
+            base_ms,
+            &[
+                ("pieza", "Pieza", false, true),
+                ("cocina", "Cocina", false, true),
+                ("bano", "Baño", false, true),
+                ("salon", "Salón", false, true),
+            ],
+        ),
+    );
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.snapshot().is_some(),
+        "initial 4-light Ready",
+    );
+
+    // 2. Rapid duplicate OK presses while pieza is pending send only one POST.
+    let first_toggle = bridge.push_hold(
+        200,
+        "OK",
+        state_json(
+            base_ms + 1_000,
+            &[
+                ("pieza", "Pieza", true, true),
+                ("cocina", "Cocina", false, true),
+                ("bano", "Baño", false, true),
+                ("salon", "Salón", false, true),
+            ],
+        ),
+    );
+    assert_eq!(house.queue_light_toggle("pieza"), Ok(true));
+    assert_eq!(
+        house.queue_light_toggle("pieza"),
+        Err("houseControlLightPending")
+    );
+    assert_eq!(
+        house.queue_light_toggle("pieza"),
+        Err("houseControlLightPending")
+    );
+    house.tick(&service, &preferences, crate::state::Page::Home, true, now);
+    let post1 = first_toggle.wait_arrived();
+    assert_eq!(post1.method, "POST");
+    assert_eq!(post1.path, "/v1/lights/pieza");
+    assert!(post1.body.contains("\"on\":true"));
+    assert_eq!(
+        house.queue_light_toggle("pieza"),
+        Err("houseControlLightPending")
+    );
+    first_toggle.release();
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| !h.is_light_pending("pieza"),
+        "first pieza toggle confirmed",
+    );
+    assert!(house.snapshot().unwrap().lights[0].on);
+    assert_eq!(house.pending_light_count(), 0);
+
+    // 3. Sequential superseded intent: immediately toggle pieza back OFF.
+    bridge.push_reply(
+        200,
+        "OK",
+        state_json(
+            base_ms + 2_000,
+            &[
+                ("pieza", "Pieza", false, true),
+                ("cocina", "Cocina", false, true),
+                ("bano", "Baño", false, true),
+                ("salon", "Salón", false, true),
+            ],
+        ),
+    );
+    assert_eq!(house.queue_light_toggle("pieza"), Ok(false));
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| !h.is_light_pending("pieza"),
+        "superseded pieza OFF confirmed",
+    );
+    assert!(!house.snapshot().unwrap().lights[0].on);
+    assert_eq!(house.snapshot().unwrap().lights_on, 0);
+    assert_eq!(house.pending_light_count(), 0);
+
+    // 4. Rapid 4-light burst filling the sync_channel(4) worker queue in one tick.
+    let burst_states = [
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, true, true, false),
+        (true, true, true, true),
+    ];
+    for (idx, (p, c, b, s)) in burst_states.into_iter().enumerate() {
+        bridge.push_reply(
+            200,
+            "OK",
+            state_json(
+                base_ms + 3_000 + idx as i64,
+                &[
+                    ("pieza", "Pieza", p, true),
+                    ("cocina", "Cocina", c, true),
+                    ("bano", "Baño", b, true),
+                    ("salon", "Salón", s, true),
+                ],
+            ),
+        );
+    }
+    for id in ["pieza", "cocina", "bano", "salon"] {
+        assert_eq!(house.queue_light_toggle(id), Ok(true));
+    }
+    assert_eq!(house.pending_light_count(), 4);
+    poll_until(
+        &mut house,
+        &service,
+        &preferences,
+        now,
+        |h| h.pending_light_count() == 0,
+        "4-light burst converged",
+    );
+
+    let snap = house.snapshot().unwrap();
+    assert!(snap.lights.iter().all(|l| l.on));
+    assert_eq!(snap.lights_on, 4);
+    assert_eq!(house.pending_light_count(), 0);
+    assert!(house.last_error().is_none());
+
+    let requests = bridge.requests();
+    let pieza_posts: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/v1/lights/pieza")
+        .collect();
+    assert_eq!(
+        pieza_posts.len(),
+        3,
+        "expected exactly 3 pieza POSTs (initial ON, superseded OFF, burst ON)"
+    );
+    assert!(pieza_posts[0].body.contains("\"on\":true"));
+    assert!(pieza_posts[1].body.contains("\"on\":false"));
+    assert!(pieza_posts[2].body.contains("\"on\":true"));
+    for id in ["cocina", "bano", "salon"] {
+        let count = requests
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == format!("/v1/lights/{id}"))
+            .count();
+        assert_eq!(count, 1, "expected exactly 1 POST for {id}");
+    }
+    bridge.assert_all_authorized();
+}

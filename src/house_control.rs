@@ -624,6 +624,16 @@ impl Service {
     }
 }
 
+fn is_older_snapshot(current: Option<&Snapshot>, incoming: &Snapshot) -> bool {
+    match (
+        current.and_then(|snapshot| snapshot.updated_at_ms),
+        incoming.updated_at_ms,
+    ) {
+        (Some(current_ts), Some(incoming_ts)) => incoming_ts < current_ts,
+        _ => false,
+    }
+}
+
 pub struct HouseControl {
     status: Status,
     pending_lights: BTreeSet<String>,
@@ -712,9 +722,12 @@ impl HouseControl {
         let _ = self.pending_lights.remove(light_id);
         match result {
             Ok(Status::Ready(snapshot)) => {
-                self.status = Status::Ready(snapshot.sanitized());
-                self.last_error = None;
+                let sanitized = snapshot.sanitized();
                 self.backoff_secs = BRIDGE_REFRESH_SECS;
+                if !is_older_snapshot(self.snapshot(), &sanitized) {
+                    self.status = Status::Ready(sanitized);
+                    self.last_error = None;
+                }
                 true
             }
             Ok(Status::Unavailable { reason_key }) => {
@@ -754,17 +767,23 @@ impl HouseControl {
                 WorkerResponse::Refreshed(next_status) => {
                     self.pending_refresh = false;
                     match &next_status {
-                        Status::Ready(_) => {
+                        Status::Ready(next_snapshot) => {
                             self.backoff_secs = BRIDGE_REFRESH_SECS;
-                            if self.status != next_status {
-                                self.status = next_status;
-                                self.last_error = None;
-                                changed = true;
+                            self.next_poll = now.saturating_add(self.backoff_secs);
+                            if !is_older_snapshot(self.snapshot(), next_snapshot) {
+                                if self.status != next_status {
+                                    self.status = next_status;
+                                    changed = true;
+                                }
+                                if self.last_error.take().is_some() {
+                                    changed = true;
+                                }
                             }
                         }
                         Status::Unavailable { .. } => {
                             self.backoff_secs =
                                 (self.backoff_secs * 2).min(BRIDGE_MAX_BACKOFF_SECS);
+                            self.next_poll = now.saturating_add(self.backoff_secs);
                             if self.status != next_status {
                                 self.status = next_status;
                                 changed = true;
@@ -796,6 +815,11 @@ impl HouseControl {
             self.next_poll = now.saturating_add(self.backoff_secs);
         }
         changed
+    }
+
+    #[cfg(test)]
+    pub fn pending_light_count(&self) -> usize {
+        self.pending_lights.len()
     }
 
     #[cfg(test)]
