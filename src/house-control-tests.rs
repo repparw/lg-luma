@@ -693,6 +693,334 @@ fn service_tick_refresh_toggle_and_unavailable_bridge_against_mock_helper() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn stale_ready_snapshots_from_refresh_and_light_command_do_not_roll_back_state() {
+    use crate::house_control::{BRIDGE_CONFIG_FILENAME, HouseControl, Service};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 2048];
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    if let Some(header_end) = text.find("\r\n\r\n") {
+                        let content_length = text
+                            .split("\r\n")
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .or_else(|| line.strip_prefix("Content-Length:"))?
+                                    .trim()
+                                    .parse::<usize>()
+                                    .ok()
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= header_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    fn write_config(dir: &Path, endpoint: &str) {
+        std::fs::write(
+            dir.join(BRIDGE_CONFIG_FILENAME),
+            format!(
+                "{{\"endpoint\":\"{endpoint}\",\"bearer_token\":\"test-bearer-token-0123456789\"}}"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn state_body_at(light_on: bool, lights_on: u16, updated_at_ms: i64) -> String {
+        json!({
+            "version": 1,
+            "source": "homeassistant",
+            "homeName": "Mi casa",
+            "updatedAtMs": updated_at_ms,
+            "lights": [
+                { "id": "pieza", "name": "Pieza", "on": light_on, "available": true }
+            ],
+            "lightsOn": lights_on,
+            "lightsTotal": 1,
+            "hasPreview": false,
+            "scenes": []
+        })
+        .to_string()
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let older_ts = now_ms - 2_000;
+    let newer_ts = now_ms - 1_000;
+
+    let mut preferences = Preferences::default();
+    preferences.house_control.enabled = true;
+    preferences.sanitize();
+    assert!(preferences.has_widget(HomeWidget::HouseControl));
+
+    // Scenario 1: an older GET /v1/state snapshot arriving after a newer
+    // POST /v1/lights/pieza confirmation must not roll back pieza.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "luma-hc-monotonic-refresh-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let get_hits = Arc::new(AtomicUsize::new(0));
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let accept_listener = listener.try_clone().unwrap();
+        let get_hits_server = get_hits.clone();
+        let requests_server = requests.clone();
+        std::thread::spawn(move || {
+            for stream in accept_listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let request = read_request(&mut stream);
+                requests_server.lock().unwrap().push(request.clone());
+                let body = if request.starts_with("POST /v1/lights/pieza") {
+                    state_body_at(true, 1, newer_ts)
+                } else {
+                    let count = get_hits_server.fetch_add(1, Ordering::SeqCst);
+                    if count == 0 {
+                        // Initial snapshot at older_ts (off).
+                        state_body_at(false, 0, older_ts)
+                    } else {
+                        // Stale refresh at older_ts (off) arriving after the newer POST.
+                        state_body_at(false, 0, older_ts)
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        write_config(&dir, &format!("http://127.0.0.1:{port}"));
+        let service = Service::new(dir.clone(), true);
+        let mut house = HouseControl::default();
+        let mut now = 1_800_000_000i64;
+        let tick = |house: &mut HouseControl, now: &mut i64| {
+            *now += 1;
+            house.tick(&service, &preferences, crate::state::Page::Home, true, *now)
+        };
+
+        // Initial GET /v1/state lands pieza OFF at older_ts.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && house.snapshot().is_none() {
+            tick(&mut house, &mut now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let initial = house.snapshot().expect("expected initial Ready snapshot");
+        assert!(!initial.lights[0].on);
+        assert_eq!(initial.updated_at_ms, Some(older_ts));
+
+        // Toggle pieza -> POST /v1/lights/pieza confirms ON at newer_ts.
+        assert_eq!(house.queue_light_toggle("pieza"), Ok(true));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && house.is_light_pending("pieza") {
+            tick(&mut house, &mut now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!house.is_light_pending("pieza"));
+        let confirmed = house.snapshot().unwrap();
+        assert!(confirmed.lights[0].on);
+        assert_eq!(confirmed.lights_on, 1);
+        assert_eq!(confirmed.updated_at_ms, Some(newer_ts));
+
+        // Trigger a subsequent GET /v1/state that returns the stale older_ts snapshot.
+        now += 10_000;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && get_hits.load(Ordering::SeqCst) < 2 {
+            tick(&mut house, &mut now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Drain the stale refresh response.
+        for _ in 0..5 {
+            tick(&mut house, &mut now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(get_hits.load(Ordering::SeqCst) >= 2);
+        let after_stale_refresh = house.snapshot().unwrap();
+        assert!(
+            after_stale_refresh.lights[0].on,
+            "stale GET /v1/state must not roll back pieza from on to off"
+        );
+        assert_eq!(after_stale_refresh.lights_on, 1);
+        assert_eq!(after_stale_refresh.updated_at_ms, Some(newer_ts));
+        assert!(house.last_error().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Scenario 2: an older POST /v1/lights/pieza confirmation arriving after a
+    // newer Status::Ready snapshot must keep the newer state, clear pending, and
+    // reset backoff_secs.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "luma-hc-monotonic-post-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let post_hits = Arc::new(AtomicUsize::new(0));
+
+        let accept_listener = listener.try_clone().unwrap();
+        let hits_server = hits.clone();
+        let post_hits_server = post_hits.clone();
+        std::thread::spawn(move || {
+            for stream in accept_listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let request = read_request(&mut stream);
+                let count = hits_server.fetch_add(1, Ordering::SeqCst);
+                let (code, reason, body) = if count == 0 {
+                    // First refresh fails with 503 so backoff_secs doubles above 5s.
+                    (
+                        503,
+                        "Service Unavailable",
+                        "{\"error\":\"backend_unavailable\"}".to_string(),
+                    )
+                } else if request.starts_with("POST /v1/lights/pieza") {
+                    post_hits_server.fetch_add(1, Ordering::SeqCst);
+                    // Stale confirmation predating newer_ts with pieza still off.
+                    (200, "OK", state_body_at(false, 0, older_ts))
+                } else {
+                    (200, "OK", state_body_at(true, 1, newer_ts))
+                };
+                let response = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        write_config(&dir, &format!("http://127.0.0.1:{port}"));
+        let service = Service::new(dir.clone(), true);
+        let mut house = HouseControl::default();
+        let mut now = 1_800_000_000i64;
+        let tick = |house: &mut HouseControl, now: &mut i64| {
+            *now += 1;
+            house.tick(&service, &preferences, crate::state::Page::Home, true, *now)
+        };
+
+        // Hit the 503 first so backoff_secs doubles to 10.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && house.backoff_secs() == 5 {
+            tick(&mut house, &mut now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(house.backoff_secs(), 10);
+
+        // Install a newer Ready snapshot at newer_ts (pieza ON) while backoff is elevated.
+        let Status::Ready(newer_snapshot) = parse_helper_state(
+            &serde_json::from_str(&state_body_at(true, 1, newer_ts)).unwrap(),
+            None,
+            now_ms / 1000,
+        )
+        .unwrap() else {
+            panic!("expected Ready snapshot");
+        };
+        house.set_status(Status::Ready(newer_snapshot));
+        assert_eq!(house.backoff_secs(), 10);
+
+        // Queue a toggle on pieza; the mock responds with an older snapshot at older_ts.
+        assert_eq!(house.queue_light_toggle("pieza"), Ok(false));
+        assert!(house.is_light_pending("pieza"));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && house.is_light_pending("pieza") {
+            tick(&mut house, &mut now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            !house.is_light_pending("pieza"),
+            "stale POST confirmation must still clear pending state"
+        );
+        assert_eq!(
+            house.backoff_secs(),
+            5,
+            "stale POST confirmation must still reset backoff_secs"
+        );
+        let current = house.snapshot().unwrap().clone();
+        assert!(
+            current.lights[0].on,
+            "stale POST confirmation must not overwrite newer Ready snapshot"
+        );
+        assert_eq!(current.lights_on, 1);
+        assert_eq!(current.updated_at_ms, Some(newer_ts));
+
+        // Verify timestamp edge cases directly on apply_light_command_result:
+        // - None timestamp is rejected when current has Some(ts)
+        let mut no_ts = current.clone();
+        no_ts.updated_at_ms = None;
+        no_ts.lights[0].on = false;
+        no_ts.lights_on = 0;
+        assert!(!house.apply_light_command_result("pieza", Ok(Status::Ready(no_ts))));
+        assert!(house.snapshot().unwrap().lights[0].on);
+        assert_eq!(house.snapshot().unwrap().updated_at_ms, Some(newer_ts));
+
+        // - Equal timestamp with identical state avoids redundant redraws
+        assert!(!house.apply_light_command_result("pieza", Ok(Status::Ready(current.clone()))));
+
+        // - Equal timestamp with updated state is accepted
+        let mut same_ts_update = current.clone();
+        same_ts_update.lights[0].on = false;
+        same_ts_update.lights_on = 0;
+        assert!(house.apply_light_command_result("pieza", Ok(Status::Ready(same_ts_update))));
+        assert!(!house.snapshot().unwrap().lights[0].on);
+        assert_eq!(house.snapshot().unwrap().updated_at_ms, Some(newer_ts));
+
+        // - Reconnect from Unavailable accepts any valid Ready snapshot
+        house.set_status(Status::default());
+        assert!(house.snapshot().is_none());
+        let mut reconnect_snap = current.clone();
+        reconnect_snap.updated_at_ms = Some(older_ts);
+        assert!(house.apply_light_command_result("pieza", Ok(Status::Ready(reconnect_snap))));
+        assert_eq!(house.snapshot().unwrap().updated_at_ms, Some(older_ts));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 mod convergence_harness {
     use super::*;
     use crate::house_control::{BRIDGE_CONFIG_FILENAME, HouseControl, Service};

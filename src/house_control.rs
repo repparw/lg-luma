@@ -624,16 +624,6 @@ impl Service {
     }
 }
 
-fn is_older_snapshot(current: Option<&Snapshot>, incoming: &Snapshot) -> bool {
-    match (
-        current.and_then(|snapshot| snapshot.updated_at_ms),
-        incoming.updated_at_ms,
-    ) {
-        (Some(current_ts), Some(incoming_ts)) => incoming_ts < current_ts,
-        _ => false,
-    }
-}
-
 pub struct HouseControl {
     status: Status,
     pending_lights: BTreeSet<String>,
@@ -714,21 +704,39 @@ impl HouseControl {
         Ok((id, target_on))
     }
 
+    fn apply_ready_snapshot(&mut self, snapshot: Snapshot) -> bool {
+        self.backoff_secs = BRIDGE_REFRESH_SECS;
+        let sanitized = snapshot.sanitized();
+        if let Status::Ready(current) = &self.status
+            && let Some(current_ts) = current.updated_at_ms
+            && sanitized
+                .updated_at_ms
+                .is_none_or(|incoming_ts| incoming_ts < current_ts)
+        {
+            return false;
+        }
+        let next_status = Status::Ready(sanitized);
+        let mut changed = false;
+        if self.status != next_status {
+            self.status = next_status;
+            changed = true;
+        }
+        if self.last_error.take().is_some() {
+            changed = true;
+        }
+        changed
+    }
+
     pub fn apply_light_command_result(
         &mut self,
         light_id: &str,
         result: Result<Status, &'static str>,
     ) -> bool {
-        let _ = self.pending_lights.remove(light_id);
+        let cleared_pending = self.pending_lights.remove(light_id);
         match result {
             Ok(Status::Ready(snapshot)) => {
-                let sanitized = snapshot.sanitized();
-                self.backoff_secs = BRIDGE_REFRESH_SECS;
-                if !is_older_snapshot(self.snapshot(), &sanitized) {
-                    self.status = Status::Ready(sanitized);
-                    self.last_error = None;
-                }
-                true
+                let updated = self.apply_ready_snapshot(snapshot);
+                cleared_pending || updated
             }
             Ok(Status::Unavailable { reason_key }) => {
                 self.last_error = Some(reason_key);
@@ -766,19 +774,10 @@ impl HouseControl {
             match response {
                 WorkerResponse::Refreshed(next_status) => {
                     self.pending_refresh = false;
-                    match &next_status {
-                        Status::Ready(next_snapshot) => {
-                            self.backoff_secs = BRIDGE_REFRESH_SECS;
+                    match next_status {
+                        Status::Ready(snapshot) => {
+                            changed |= self.apply_ready_snapshot(snapshot);
                             self.next_poll = now.saturating_add(self.backoff_secs);
-                            if !is_older_snapshot(self.snapshot(), next_snapshot) {
-                                if self.status != next_status {
-                                    self.status = next_status;
-                                    changed = true;
-                                }
-                                if self.last_error.take().is_some() {
-                                    changed = true;
-                                }
-                            }
                         }
                         Status::Unavailable { .. } => {
                             self.backoff_secs =
@@ -831,5 +830,10 @@ impl HouseControl {
             }
             Status::Unavailable { reason_key } => Status::Unavailable { reason_key },
         };
+    }
+
+    #[cfg(test)]
+    pub fn backoff_secs(&self) -> i64 {
+        self.backoff_secs
     }
 }
