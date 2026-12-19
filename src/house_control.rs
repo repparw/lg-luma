@@ -771,6 +771,7 @@ impl HouseControl {
                             }
                         }
                     }
+                    self.next_poll = now.saturating_add(self.backoff_secs);
                 }
                 WorkerResponse::LightCommand { id, result } => {
                     changed |= self.apply_light_command_result(&id, result);

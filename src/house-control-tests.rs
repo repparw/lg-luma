@@ -692,3 +692,324 @@ fn service_tick_refresh_toggle_and_unavailable_bridge_against_mock_helper() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn service_tick_delayed_503_honors_doubled_backoff() {
+    use crate::house_control::{BRIDGE_CONFIG_FILENAME, HouseControl, Service};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn read_request(stream: &mut TcpStream) {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 2048];
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&bytes).contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "luma-hc-delayed-503-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (req_tx, req_rx) = mpsc::channel::<usize>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let accept_listener = listener.try_clone().unwrap();
+    let hits_server = hits.clone();
+    std::thread::spawn(move || {
+        for stream in accept_listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            read_request(&mut stream);
+            let hit = hits_server.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = req_tx.send(hit);
+            if release_rx.recv().is_err() {
+                break;
+            }
+            let body = "{\"error\":\"backend_unavailable\"}";
+            let response = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    std::fs::write(
+        dir.join(BRIDGE_CONFIG_FILENAME),
+        format!(
+            "{{\"endpoint\":\"http://127.0.0.1:{port}\",\"bearer_token\":\"test-bearer-token-0123456789\"}}"
+        ),
+    )
+    .unwrap();
+
+    let mut preferences = Preferences::default();
+    preferences.house_control.enabled = true;
+    preferences.sanitize();
+
+    let service = Service::new(dir.clone(), true);
+    let mut house = HouseControl::default();
+    let mut now = 1_800_000_000i64;
+    let tick_at = |house: &mut HouseControl, now: i64| {
+        house.tick(&service, &preferences, crate::state::Page::Home, true, now);
+    };
+
+    // Dispatch the initial refresh (initial next_poll = now + 5).
+    house.set_status(Status::Ready(Snapshot::default()));
+    tick_at(&mut house, now);
+    assert_eq!(req_rx.recv_timeout(Duration::from_secs(3)), Ok(1));
+
+    // Advance past the initial 5s poll window before releasing the 503 reply.
+    now += 6;
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !matches!(house.status(), Status::Unavailable { .. }) {
+        tick_at(&mut house, now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        matches!(house.status(), Status::Unavailable { .. }),
+        "expected Unavailable after delayed 503"
+    );
+
+    // Draining the delayed 503 must not immediately dispatch a second GET on the same tick.
+    assert!(
+        req_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "delayed 503 must not trigger an immediate re-request on the same tick"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Ticking through the first 9s of the doubled 10s backoff must keep requests suppressed.
+    for _ in 0..9 {
+        now += 1;
+        tick_at(&mut house, now);
+    }
+    assert!(
+        req_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "no re-request before the doubled 10s backoff elapses"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Once the full 10s backoff elapses, the next poll fires.
+    now += 1;
+    house.set_status(Status::Ready(Snapshot::default()));
+    tick_at(&mut house, now);
+    assert_eq!(
+        req_rx.recv_timeout(Duration::from_secs(3)),
+        Ok(2),
+        "expected second poll once 10s backoff elapses"
+    );
+
+    // Repeated delayed 503s double to 20s and stay capped at BRIDGE_MAX_BACKOFF_SECS (30s).
+    for (expected_backoff, next_hit) in [(20i64, 3usize), (30, 4), (30, 5)] {
+        now += expected_backoff + 1;
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !matches!(house.status(), Status::Unavailable { .. }) {
+            tick_at(&mut house, now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(house.status(), Status::Unavailable { .. }));
+        assert!(
+            req_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "delayed 503 must not re-request on the same tick"
+        );
+
+        now += expected_backoff - 1;
+        tick_at(&mut house, now);
+        assert!(
+            req_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "no re-request before {expected_backoff}s backoff elapses"
+        );
+
+        now += 1;
+        house.set_status(Status::Ready(Snapshot::default()));
+        tick_at(&mut house, now);
+        assert_eq!(
+            req_rx.recv_timeout(Duration::from_secs(3)),
+            Ok(next_hit),
+            "expected poll #{next_hit} once {expected_backoff}s backoff elapses"
+        );
+    }
+
+    drop(release_tx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn service_tick_delayed_200_waits_full_refresh_interval() {
+    use crate::house_control::{BRIDGE_CONFIG_FILENAME, HouseControl, Service};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn read_request(stream: &mut TcpStream) {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 2048];
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&bytes).contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn ready_body() -> String {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        json!({
+            "version": 1,
+            "source": "homeassistant",
+            "homeName": "Mi casa",
+            "updatedAtMs": now_ms,
+            "lights": [
+                { "id": "pieza", "name": "Pieza", "on": false, "available": true }
+            ],
+            "lightsOn": 0,
+            "lightsTotal": 1,
+            "hasPreview": false,
+            "scenes": []
+        })
+        .to_string()
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "luma-hc-delayed-200-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (req_tx, req_rx) = mpsc::channel::<usize>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let accept_listener = listener.try_clone().unwrap();
+    let hits_server = hits.clone();
+    std::thread::spawn(move || {
+        for stream in accept_listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            read_request(&mut stream);
+            let hit = hits_server.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = req_tx.send(hit);
+            if release_rx.recv().is_err() {
+                break;
+            }
+            let body = ready_body();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    std::fs::write(
+        dir.join(BRIDGE_CONFIG_FILENAME),
+        format!(
+            "{{\"endpoint\":\"http://127.0.0.1:{port}\",\"bearer_token\":\"test-bearer-token-0123456789\"}}"
+        ),
+    )
+    .unwrap();
+
+    let mut preferences = Preferences::default();
+    preferences.house_control.enabled = true;
+    preferences.sanitize();
+
+    let service = Service::new(dir.clone(), true);
+    let mut house = HouseControl::default();
+    let mut now = 1_800_000_000i64;
+    let tick_at = |house: &mut HouseControl, now: i64| {
+        house.tick(&service, &preferences, crate::state::Page::Home, true, now);
+    };
+
+    // Dispatch the initial refresh (initial next_poll = now + 5).
+    tick_at(&mut house, now);
+    assert_eq!(req_rx.recv_timeout(Duration::from_secs(3)), Ok(1));
+
+    // Advance past the initial 5s poll window before releasing the 200 reply.
+    now += 6;
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && house.snapshot().is_none() {
+        tick_at(&mut house, now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        house.snapshot().is_some(),
+        "expected Ready after delayed 200"
+    );
+
+    // Draining the delayed 200 must not immediately send a second GET /v1/state on the same tick.
+    assert!(
+        req_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "delayed 200 must not trigger an immediate redundant GET on the same tick"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Ticking through the first 4s of the fresh 5s interval must not poll yet.
+    for _ in 0..4 {
+        now += 1;
+        tick_at(&mut house, now);
+    }
+    assert!(
+        req_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "no re-request before the 5s refresh interval elapses"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Once 5s elapses from when the delayed 200 drained, the next poll fires.
+    now += 1;
+    tick_at(&mut house, now);
+    assert_eq!(
+        req_rx.recv_timeout(Duration::from_secs(3)),
+        Ok(2),
+        "expected second poll after 5s refresh interval"
+    );
+
+    drop(release_tx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
