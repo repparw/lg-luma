@@ -56,6 +56,7 @@ mod web_access;
 #[path = "web-settings.rs"]
 mod web_settings;
 mod webhook;
+mod widget_actions;
 #[cfg(all(feature = "webos", any(target_os = "linux", test)))]
 #[path = "webos-compat.rs"]
 mod webos_compat;
@@ -496,7 +497,8 @@ impl EffectServices<'_> {
                         self.platform.send(request)
                     });
                 }
-                Effect::FireWebhook(tile) => self.webhook.send(tile),
+                Effect::FireWebhook(tile) => self.webhook.send(tile, None),
+                Effect::FireWidgetAction(id, tile) => self.webhook.send(tile, Some(id)),
                 Effect::UpdateDownload(release) => {
                     self.updates.request(update::Request::Download(release))
                 }
@@ -2145,9 +2147,15 @@ fn run() -> Result<(), String> {
             }
         }
         let mut refresh_tv_clock = false;
-        while let Ok(webhook::Response::Done { title, result }) =
+        while let Ok(webhook::Response::Done { title, widget, result }) =
             webhook_service.receiver.try_recv()
         {
+            if let Some(id) = widget {
+                state.lua_action_finished(id);
+                if result.is_ok() {
+                    lua_widgets.refresh_after_action(id);
+                }
+            }
             let key = match result {
                 Ok(()) => "tileSent",
                 Err(error) => {

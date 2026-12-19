@@ -17,6 +17,15 @@ local function column(rows)
 end
 return {
     card = column, column = column, row = row,
+    actionRow = function(name, options)
+        options = options or {}
+        return row {
+            {"caption", tostring(options.label or name)},
+            action = name,
+            actionDisabled = options.disabled == true,
+            actionWidth = options.width,
+        }
+    end,
     grid = function(items) return {"grid", column(items), columns=items.columns, gap=items.gap} end,
     stack = function(items) return {"stack", column(items)} end,
     divider = function(options) return {"divider", options or {}} end,

@@ -85,6 +85,7 @@ pub(super) fn home_widgets(out: &mut Scene, state: &State, assets: &Assets, now:
                     failed,
                     p.language,
                     card.map(|c| &c.images),
+                    Some((state, i)),
                 );
                 out.draw.push(Draw::Clip(None));
             }
@@ -308,7 +309,7 @@ fn paint_row(
 }
 
 fn paint(out: &mut Scene, assets: &Assets, cell: Rect, rows: &[Line], stale: bool, lang: Language) {
-    paint_lines(out, assets, cell, rows, stale, lang, None);
+    paint_lines(out, assets, cell, rows, stale, lang, None, None);
 }
 
 fn paint_lines(
@@ -319,6 +320,7 @@ fn paint_lines(
     stale: bool,
     lang: Language,
     images: Option<&crate::widgets::Images>,
+    actions: Option<(&State, u32)>,
 ) {
     if rows.is_empty() {
         return;
@@ -373,6 +375,7 @@ fn paint_lines(
                         false,
                         lang,
                         images,
+                        None,
                     );
                     out.draw.push(Draw::Clip(Some(cell)));
                 }
@@ -385,7 +388,47 @@ fn paint_lines(
                 } else {
                     row.top.map_or(y, |t| cell.y + t)
                 };
-                paint_row(out, assets, cell, row, top, images);
+                if let (Some((state, id)), Some(action)) = (actions, &row.action) {
+                    let target = Target::LuaAction(id, action.clone());
+                    let width = (cell.w - 8.).min(row.action_width.unwrap_or(cell.w));
+                    let rect = Rect::new(cell.x + 4., y + 2., width, height - 4.);
+                    if width >= 48. && rect.h >= 16. {
+                        let title = state.lua_action_tile(id, action).map(|tile| &tile.title);
+                        let focused =
+                            title.is_some() && state.focus == target && state.overlay.is_none();
+                        out.shape(rect, 10., c(0x151515, if focused { 0.78 } else { 0.48 }));
+                        if focused {
+                            out.border(rect, 10., 2., WHITE);
+                        }
+                        if let Some(title) = title {
+                            let (label, style) =
+                                assets.fit_line(title, text(20., 600, 0.), width - 16., 12.);
+                            out.text(
+                                label,
+                                Rect::new(rect.x + 8., rect.y, width - 16., rect.h),
+                                style,
+                                WHITE,
+                                true,
+                            );
+                            // Keep the focused control in the scene while the
+                            // request runs. Activation independently rejects repeats.
+                            out.control(target, rect, true);
+                        } else {
+                            let caption = row.items.first().map_or("", |span| span.value.as_str());
+                            let (label, style) =
+                                assets.fit_line(caption, text(20., 500, 0.), width - 16., 12.);
+                            out.text(
+                                label,
+                                Rect::new(rect.x + 8., rect.y, width - 16., rect.h),
+                                style,
+                                c(0xffffff, 0.55),
+                                true,
+                            );
+                        }
+                    }
+                } else {
+                    paint_row(out, assets, cell, row, top, images);
+                }
             }
             Line::Chart { series, color } => {
                 let color = widget_color(color, 1.);

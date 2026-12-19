@@ -37,6 +37,12 @@ pub struct Row {
     pub gap: f32,
     pub fit: bool,
     pub center: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub action_disabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_width: Option<f32>,
     pub items: Vec<Span>,
 }
 
@@ -66,12 +72,31 @@ fn number(t: &Table, key: &str, low: f32, high: f32) -> Result<Option<f32>> {
     Ok(value)
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 impl Row {
     pub fn parse(t: Table) -> Result<Self> {
         if !(1..=6).contains(&t.raw_len()) {
             return Err(invalid("Expected 1..6 row items"));
         }
+        let action = t.raw_get::<Option<String>>("action")?;
+        if action.as_deref().is_some_and(|name| {
+            name.is_empty()
+                || name.len() > 32
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) {
+            return Err(invalid("Invalid action name"));
+        }
         Ok(Self {
+            action,
+            action_disabled: t
+                .raw_get::<Option<bool>>("actionDisabled")?
+                .unwrap_or_default(),
+            action_width: number(&t, "actionWidth", 48., 1752.)?,
             top: number(&t, "top", 0., 280.)?,
             left: number(&t, "left", 0., 1752.)?.unwrap_or_default(),
             gap: number(&t, "gap", 0., 128.)?.unwrap_or(8.),

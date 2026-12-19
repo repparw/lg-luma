@@ -268,6 +268,7 @@ pub fn clock(now: OffsetDateTime) -> Value {
 
 #[derive(Default)]
 pub struct Card {
+    pub revision: String,
     pub rows: Vec<Line>,
     pub failed: bool,
     pub images: Images,
@@ -340,6 +341,12 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    pub fn refresh_after_action(&mut self, id: u32) {
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.next = Instant::now();
+        }
+    }
+
     pub fn tick(
         &mut self,
         state: &mut State,
@@ -386,6 +393,7 @@ impl Scheduler {
                 job.result = None;
                 running -= 1;
                 let card = state.lua_cards.entry(i).or_default();
+                card.revision.clone_from(&installed.revision);
                 card.failed = rows.is_none() || feeds.stale;
                 card.images.clone_from(&feeds.images);
                 job.feeds = feeds;
