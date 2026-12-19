@@ -758,9 +758,9 @@ impl HouseControl {
                             self.backoff_secs = BRIDGE_REFRESH_SECS;
                             if self.status != next_status {
                                 self.status = next_status;
-                                self.last_error = None;
                                 changed = true;
                             }
+                            changed |= self.last_error.take().is_some();
                         }
                         Status::Unavailable { .. } => {
                             self.backoff_secs =

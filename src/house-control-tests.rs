@@ -692,3 +692,237 @@ fn service_tick_refresh_toggle_and_unavailable_bridge_against_mock_helper() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ready_refresh_clears_stale_last_error_even_when_snapshot_is_unchanged() {
+    use crate::house_control::{BRIDGE_CONFIG_FILENAME, HouseControl, Service};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 2048];
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    if let Some(header_end) = text.find("\r\n\r\n") {
+                        let content_length = text
+                            .split("\r\n")
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .or_else(|| line.strip_prefix("Content-Length:"))?
+                                    .trim()
+                                    .parse::<usize>()
+                                    .ok()
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= header_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    const FIXED_UPDATED_AT_MS: i64 = 1_800_000_000_000;
+    let unchanged_state_body = json!({
+        "version": 1,
+        "source": "homeassistant",
+        "homeName": "Mi casa",
+        "updatedAtMs": FIXED_UPDATED_AT_MS,
+        "lights": [
+            { "id": "pieza", "name": "Pieza", "on": false, "available": true }
+        ],
+        "lightsOn": 0,
+        "lightsTotal": 1,
+        "hasPreview": false,
+        "scenes": []
+    })
+    .to_string();
+
+    let dir = std::env::temp_dir().join(format!(
+        "luma-hc-stale-error-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fail_gets = Arc::new(AtomicBool::new(false));
+    let fail_posts = Arc::new(AtomicBool::new(true));
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits = Arc::new(AtomicUsize::new(0));
+
+    let accept_listener = listener.try_clone().unwrap();
+    let fail_gets_server = fail_gets.clone();
+    let fail_posts_server = fail_posts.clone();
+    let get_hits_server = get_hits.clone();
+    let post_hits_server = post_hits.clone();
+    let body_server = unchanged_state_body.clone();
+    std::thread::spawn(move || {
+        for stream in accept_listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            let request = read_request(&mut stream);
+            let (code, reason, body) = if request.starts_with("POST /v1/lights/pieza") {
+                post_hits_server.fetch_add(1, Ordering::SeqCst);
+                if fail_posts_server.load(Ordering::SeqCst) {
+                    (
+                        503,
+                        "Service Unavailable",
+                        "{\"error\":\"backend_unavailable\"}".to_string(),
+                    )
+                } else {
+                    (200, "OK", body_server.clone())
+                }
+            } else {
+                get_hits_server.fetch_add(1, Ordering::SeqCst);
+                if fail_gets_server.load(Ordering::SeqCst) {
+                    (
+                        503,
+                        "Service Unavailable",
+                        "{\"error\":\"backend_unavailable\"}".to_string(),
+                    )
+                } else {
+                    (200, "OK", body_server.clone())
+                }
+            };
+            let response = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    std::fs::write(
+        dir.join(BRIDGE_CONFIG_FILENAME),
+        format!(
+            "{{\"endpoint\":\"http://127.0.0.1:{port}\",\"bearer_token\":\"test-bearer-token-0123456789\"}}"
+        ),
+    )
+    .unwrap();
+
+    let mut preferences = Preferences::default();
+    preferences.house_control.enabled = true;
+    preferences.sanitize();
+
+    let service = Service::new(dir.clone(), true);
+    let mut house = HouseControl::default();
+    let mut now = 1_800_000_000i64;
+    let tick = |house: &mut HouseControl, now: &mut i64| -> bool {
+        *now += 1;
+        house.tick(&service, &preferences, crate::state::Page::Home, true, *now)
+    };
+
+    // 1. Initial healthy 200 refresh establishes Ready status.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && house.snapshot().is_none() {
+        let _ = tick(&mut house, &mut now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let initial_snapshot = house
+        .snapshot()
+        .expect("expected initial Ready snapshot")
+        .clone();
+    assert!(house.last_error().is_none());
+
+    // 2. A 503 light toggle failure sets last_error while keeping Ready status unchanged.
+    assert_eq!(house.queue_light_toggle("pieza"), Ok(true));
+    assert!(house.is_light_pending("pieza"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && house.is_light_pending("pieza") {
+        let _ = tick(&mut house, &mut now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!house.is_light_pending("pieza"));
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(house.last_error(), Some("houseControlCommandFailed"));
+    assert_eq!(house.snapshot(), Some(&initial_snapshot));
+
+    // 3. A subsequent healthy 200 refresh with an identical snapshot must clear last_error
+    //    and report changed == true so the UI redraws.
+    now += 10_000;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut cleared_changed = false;
+    while Instant::now() < deadline && house.last_error().is_some() {
+        cleared_changed |= tick(&mut house, &mut now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        house.last_error().is_none(),
+        "unchanged ready refresh must clear stale last_error"
+    );
+    assert!(
+        cleared_changed,
+        "clearing stale last_error on unchanged ready refresh must trigger a redraw"
+    );
+    assert_eq!(house.snapshot(), Some(&initial_snapshot));
+
+    // 4. Another unchanged 200 refresh when last_error is already None must keep changed == false.
+    let gets_before = get_hits.load(Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && get_hits.load(Ordering::SeqCst) < gets_before + 2 {
+        now += 10_000;
+        let changed = tick(&mut house, &mut now);
+        assert!(
+            !changed,
+            "unchanged ready refresh with last_error == None must not trigger a redraw"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        get_hits.load(Ordering::SeqCst) >= gets_before + 2,
+        "expected at least one completed no-op refresh"
+    );
+    assert!(house.last_error().is_none());
+
+    // 5. Reconnecting from Status::Unavailable with a stale last_error clears last_error
+    //    and reports changed == true.
+    fail_gets.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && house.snapshot().is_some() {
+        now += 10_000;
+        let _ = tick(&mut house, &mut now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(house.status(), Status::Unavailable { .. }));
+    assert_eq!(
+        house.prepare_light_toggle("pieza"),
+        Err("houseControlUnavailable")
+    );
+    assert_eq!(house.last_error(), Some("houseControlUnavailable"));
+
+    fail_gets.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut reconnect_changed = false;
+    while Instant::now() < deadline && house.snapshot().is_none() {
+        now += 10_000;
+        reconnect_changed |= tick(&mut house, &mut now);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(house.snapshot().is_some(), "expected Ready after reconnect");
+    assert!(reconnect_changed);
+    assert!(
+        house.last_error().is_none(),
+        "reconnect from Unavailable must clear stale last_error"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
